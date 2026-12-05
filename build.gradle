@@ -1,0 +1,58 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version '1.17-SNAPSHOT'
+}
+
+group = 'io.github.nvidiumterraincache'
+version = '0.3.0+mc26.3'
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+}
+
+repositories {
+    maven { url = 'https://api.modrinth.com/maven' }
+    maven { url = 'https://maven.caffeinemc.net/releases' }
+    mavenCentral()
+}
+
+dependencies {
+    minecraft 'com.mojang:minecraft:26.3'
+    implementation "net.fabricmc:fabric-loader:${providers.gradleProperty('fabricLoaderVersion').getOrElse('0.19.3')}"
+    implementation 'net.caffeinemc:sodium-fabric:0.9.3+mc26.3'
+    implementation 'maven.modrinth:SfMw2IZN:acRsteF6'
+    implementation 'net.fabricmc.fabric-api:fabric-api:0.160.6+26.3'
+}
+
+processResources {
+    inputs.property 'version', project.version
+    filesMatching('fabric.mod.json') {
+        expand 'version': project.version
+    }
+}
+
+jar {
+    from('LICENSE.txt')
+}
+
+sourceSets {
+    storageChecks {
+        compileClasspath += sourceSets.main.runtimeClasspath
+        runtimeClasspath += sourceSets.main.runtimeClasspath
+    }
+}
+
+tasks.register('storageChecks', JavaExec) {
+    dependsOn storageChecksClasses
+    classpath = sourceSets.storageChecks.runtimeClasspath
+    mainClass = 'io.github.nvidiumterraincache.StorageChecks'
+}
+
+tasks.register('compressionBenchmark', JavaExec) {
+    dependsOn storageChecksClasses
+    classpath = sourceSets.storageChecks.runtimeClasspath
+    mainClass = 'io.github.nvidiumterraincache.CompressionBenchmark'
+    args providers.gradleProperty('benchmarkCacheDir').getOrElse('run/saves/New World/nvidium-terrain-cache')
+}
+
+check.dependsOn storageChecks

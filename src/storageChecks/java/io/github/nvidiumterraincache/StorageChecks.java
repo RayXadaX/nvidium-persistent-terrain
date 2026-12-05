@@ -1,0 +1,372 @@
+package io.github.nvidiumterraincache;
+
+import net.minecraft.core.SectionPos;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.channels.FileChannel;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.TimeUnit;
+
+public final class StorageChecks {
+    private static final int QUAD_BYTES = 64;
+
+    public static void main(String[] args) throws Exception {
+        Path root = Files.createTempDirectory("ntc-storage-checks");
+        try {
+            regionRoundTrip(root);
+            incrementalRegion(root);
+            interruptedCommit(root);
+            compactWhileReading(root);
+            invalidPayload();
+            partitionsAndPaging(root);
+            warmOverlay(root);
+            provisionalLifetime(root);
+            uploadPressure();
+            adjacentUploads();
+            videoSettings(root);
+            System.out.println("Terrain cache storage and session checks passed");
+        } finally {
+            // Clean only paths created by this check.
+            try (var files = Files.walk(root)) {
+                for (Path file : files.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                    Files.deleteIfExists(file);
+                }
+            }
+        }
+    }
+
+    private static void regionRoundTrip(Path root) throws Exception {
+        Path file = root.resolve("round-trip.ntc");
+        Mesh first = mesh(4, 1);
+        Mesh second = mesh(20, 2);
+        Mesh replacement = mesh(12, 3);
+        RegionFile.update(file, Map.of(0, first, 255, second));
+        try (var zip = RegionFile.open(file)) {
+            equivalent(first, RegionFile.read(zip, 0, QUAD_BYTES));
+            equivalent(second, RegionFile.read(zip, 255, QUAD_BYTES));
+            check(RegionFile.read(zip, 1, QUAD_BYTES) == null, "missing section");
+        }
+        RegionFile.update(file, Map.of(0, replacement));
+        try (var zip = RegionFile.open(file)) {
+            equivalent(replacement, RegionFile.read(zip, 0, QUAD_BYTES));
+            equivalent(second, RegionFile.read(zip, 255, QUAD_BYTES));
+        }
+        var deletions = new HashMap<Integer, Mesh>();
+        deletions.put(0, null);
+        RegionFile.update(file, deletions);
+        try (var zip = RegionFile.open(file)) {
+            check(RegionFile.read(zip, 0, QUAD_BYTES) == null, "deleted section");
+            equivalent(second, RegionFile.read(zip, 255, QUAD_BYTES));
+        }
+        deletions.put(255, null);
+        RegionFile.update(file, deletions);
+        check(!Files.exists(file), "empty region removed");
+
+        Files.write(file, new byte[]{0, 0, 0});
+        RegionFile.update(file, Map.of(255, second));
+        try (var zip = RegionFile.open(file)) {
+            equivalent(second, RegionFile.read(zip, 255, QUAD_BYTES));
+        }
+    }
+
+    private static void incrementalRegion(Path root) throws Exception {
+        Path file = root.resolve("upgrade.ntc");
+        Mesh untouched = mesh(24_000, 11);
+        Mesh before = mesh(32, 13);
+        Mesh after = mesh(64, 14);
+        try (var zip = new java.util.zip.ZipOutputStream(Files.newOutputStream(file))) {
+            writeLegacy(zip, 0, before);
+            writeLegacy(zip, 15, untouched);
+        }
+        java.util.concurrent.CompletableFuture<Void> migration;
+        try (var legacy = RegionFile.open(file)) {
+            equivalent(before, RegionFile.read(legacy, 0, QUAD_BYTES));
+            migration = updateInBackground(file, 0, after);
+            awaitReplacement(file, migration);
+            equivalent(before, RegionFile.read(legacy, 0, QUAD_BYTES));
+        }
+        migration.get(5, TimeUnit.SECONDS);
+        long initial = Files.size(file);
+        long written = RegionFile.update(file, Map.of(0, before), MeshCompression.LZ4);
+        long growth = Files.size(file) - initial;
+        check(growth > 0 && written > growth && written - growth < 8192 && written < initial / 10,
+                "single section appends its payload and index without rewriting neighbors");
+        check(RegionFile.update(file, Map.of(0, before), MeshCompression.LZ4) == 0, "identical writes are skipped");
+        try (var upgraded = RegionFile.open(file)) {
+            equivalent(before, RegionFile.read(upgraded, 0, QUAD_BYTES));
+            equivalent(untouched, RegionFile.read(upgraded, 15, QUAD_BYTES));
+        }
+        System.out.printf(java.util.Locale.ROOT, "Incremental fixture: %,d bytes written for a %,d-byte region%n",
+                written, initial);
+    }
+
+    private static void writeLegacy(java.util.zip.ZipOutputStream zip, int slot, Mesh mesh) throws IOException {
+        byte[] bytes = MeshCompression.encode(MeshCompression.serialize(mesh), MeshCompression.DEFLATE);
+        var crc = new java.util.zip.CRC32();
+        crc.update(bytes);
+        var entry = new java.util.zip.ZipEntry(Integer.toString(slot));
+        entry.setMethod(java.util.zip.ZipEntry.STORED);
+        entry.setSize(bytes.length);
+        entry.setCrc(crc.getValue());
+        zip.putNextEntry(entry);
+        zip.write(bytes);
+        zip.closeEntry();
+    }
+
+    private static void interruptedCommit(Path root) throws Exception {
+        Path file = root.resolve("torn.ntc");
+        Mesh old = mesh(4, 15);
+        Mesh next = mesh(8, 16);
+        RegionFile.update(file, Map.of(0, old));
+        RegionFile.update(file, Map.of(0, next));
+        try (var channel = FileChannel.open(file, java.nio.file.StandardOpenOption.WRITE)) {
+            // Generation 2 writes the first index; invalidate its recorded generation without updating its CRC.
+            channel.write(ByteBuffer.wrap(new byte[]{42}), Integer.BYTES);
+        }
+        try (var recovered = RegionFile.open(file)) {
+            equivalent(old, RegionFile.read(recovered, 0, QUAD_BYTES));
+        }
+        RegionFile.update(file, Map.of(5, next), MeshCompression.LZ4);
+        try (var channel = FileChannel.open(file, java.nio.file.StandardOpenOption.READ, java.nio.file.StandardOpenOption.WRITE)) {
+            long lastByte = channel.size() - 1;
+            var original = ByteBuffer.allocate(1);
+            check(channel.read(original, lastByte) == 1, "test payload is present");
+            channel.write(ByteBuffer.wrap(new byte[]{(byte) (original.array()[0] ^ 1)}), lastByte);
+        }
+        try (var damaged = RegionFile.open(file)) {
+            equivalent(old, RegionFile.read(damaged, 0, QUAD_BYTES));
+            try {
+                RegionFile.read(damaged, 5, QUAD_BYTES);
+                throw new AssertionError("damaged payload accepted");
+            } catch (IOException expected) {
+                // A corrupt section must not prevent reads of its neighbors.
+            }
+        }
+        RegionFile.update(file, Map.of(5, next), MeshCompression.LZ4);
+        try (var repaired = RegionFile.open(file)) {
+            equivalent(next, RegionFile.read(repaired, 5, QUAD_BYTES));
+        }
+    }
+
+    private static void compactWhileReading(Path root) throws Exception {
+        Path file = root.resolve("compact.ntc");
+        Mesh original = mesh(28_000, 17);
+        Mesh smaller = mesh(4_000, 18);
+        RegionFile.update(file, Map.of(0, original), MeshCompression.LZ4);
+        long initial = Files.size(file);
+        java.util.concurrent.CompletableFuture<Void> compaction;
+        try (var snapshot = RegionFile.open(file)) {
+            compaction = updateInBackground(file, 0, smaller);
+            awaitReplacement(file, compaction);
+            equivalent(original, RegionFile.read(snapshot, 0, QUAD_BYTES));
+        }
+        compaction.get(5, TimeUnit.SECONDS);
+        RegionFile.update(file, Map.of(3, mesh(1, 19)), MeshCompression.LZ4);
+        check(Files.size(file) < initial / 2, "obsolete payloads were compacted");
+        try (var latest = RegionFile.open(file)) {
+            equivalent(smaller, RegionFile.read(latest, 0, QUAD_BYTES));
+        }
+    }
+
+    private static void awaitReplacement(Path file, java.util.concurrent.CompletableFuture<Void> update)
+            throws InterruptedException {
+        Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!Files.exists(temporary) && !update.isDone() && System.nanoTime() < deadline) Thread.sleep(5);
+        check(Files.exists(temporary) && !update.isDone(), "replacement waits for the open reader, not its encoding");
+    }
+
+    private static java.util.concurrent.CompletableFuture<Void> updateInBackground(Path file, int slot, Mesh mesh) {
+        return java.util.concurrent.CompletableFuture.runAsync(() -> {
+            try {
+                RegionFile.update(file, Map.of(slot, mesh), MeshCompression.LZ4);
+            } catch (IOException exception) {
+                throw new java.util.concurrent.CompletionException(exception);
+            }
+        });
+    }
+
+    private static void invalidPayload() throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        try (var output = new DataOutputStream(bytes)) {
+            mesh(10, 5).write(output);
+        }
+        byte[] payload = bytes.toByteArray();
+        byte[][] malformed = {Arrays.copyOf(payload, payload.length - 1),
+                Arrays.copyOf(payload, payload.length + 1), payload.clone()};
+        malformed[2][18] = 127;
+        for (byte[] bad : malformed) {
+            try {
+                Mesh.read(new DataInputStream(new ByteArrayInputStream(bad)), QUAD_BYTES);
+                throw new AssertionError("invalid section accepted");
+            } catch (IOException expected) {
+                // The section is rejected without allocating an unbounded buffer.
+            }
+        }
+    }
+
+    private static void partitionsAndPaging(Path root) throws Exception {
+        long key = SectionPos.asLong(-5, -2, -8);
+        Region region = Region.of(key);
+        check(region.key(region.slot(key)) == key, "negative coordinates round trip");
+        var first = new CacheIdentity(root, root.resolve("dimension-one"), QUAD_BYTES);
+        var second = new CacheIdentity(root, root.resolve("dimension-two"), QUAD_BYTES);
+        var source = Map.of(0, mesh(31_000, 0), 2, mesh(31_000, 2),
+                8, mesh(31_000, 8), 12, mesh(31_000, 12));
+        RegionFile.update(first.directory().resolve(region.filename()), source);
+        var area = new CacheStorage.Area(-8, -4, -8, 8, -4, -1, 8);
+        var result = new ArrayList<CacheStorage.Item>();
+        int cursor = 0;
+        int batches = 0;
+        do {
+            var batch = CacheStorage.read(first, region, area, cursor).get(5, TimeUnit.SECONDS);
+            result.addAll(batch.items());
+            cursor = batch.cursor();
+            batches++;
+        } while (cursor >= 0);
+        check(batches > 1 && result.size() == source.size(), "bounded reads resume without losing sections");
+        check(result.getFirst().key() == region.key(0), "nearest section read first");
+        for (var entry : result) equivalent(source.get(region.slot(entry.key())), entry.mesh());
+        check(CacheStorage.read(second, region, area, 0).get(5, TimeUnit.SECONDS).items().isEmpty(),
+                "isolated dimension");
+    }
+
+    private static void warmOverlay(Path root) throws Exception {
+        var identity = new CacheIdentity(root, root.resolve("warm"), QUAD_BYTES);
+        var region = new Region(0, 0, 0);
+        var area = new CacheStorage.Area(0, 0, 0, 2, 0, 3, 2);
+        long key = region.key(0);
+        Mesh before = mesh(4, 1);
+        Mesh after = mesh(8, 2);
+        RegionFile.update(identity.directory().resolve(region.filename()), Map.of(0, before));
+        CacheStorage.record(identity, key, after);
+        var batch = CacheStorage.read(identity, region, area, 0).get(5, TimeUnit.SECONDS);
+        equivalent(after, batch.items().getFirst().mesh());
+        CacheStorage.record(identity, key, null);
+        batch = CacheStorage.read(identity, region, area, 0).get(5, TimeUnit.SECONDS);
+        check(batch.items().isEmpty(), "empty real build suppresses disk data");
+        Path regionPath = identity.directory().resolve(region.filename());
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (Files.exists(regionPath) && System.nanoTime() < deadline) Thread.sleep(25);
+        check(!Files.exists(regionPath), "queued deletion reaches disk");
+    }
+
+    private static void provisionalLifetime(Path root) throws Exception {
+        var identity = new CacheIdentity(root, root.resolve("provisional"), QUAD_BYTES);
+        var region = new Region(4, 0, 0);
+        long live = region.key(0);
+        long built = region.key(1);
+        long cached = region.key(2);
+        RegionFile.update(identity.directory().resolve(region.filename()),
+                Map.of(0, mesh(4, 0), 1, mesh(4, 1), 2, mesh(4, 2)));
+        var terrain = new FakeTerrain();
+        var session = new CacheSession(identity, terrain, 0, 3);
+        terrain.ntc$bind(session);
+        session.realBuild(live);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!terrain.installed.contains(cached) && System.nanoTime() < deadline) {
+            session.render(0, 18, 0, 16, 67, 2048, true, ViewPriority.NONE, key -> key == built);
+            Thread.sleep(10);
+        }
+        check(terrain.installed.equals(java.util.Set.of(cached)), "real builds take precedence over cached sections");
+        session.render(128, 18, 0, 16, 67, 2048, true, ViewPriority.NONE, ignored -> false);
+        check(terrain.installed.isEmpty(), "provisional terrain removed after moving out of range");
+        session.close(true);
+    }
+
+    private static void uploadPressure() {
+        var pacing = new UploadPacing();
+        var config = CacheSettings.DEFAULT;
+        long now = 1_000_000_000L;
+        int before = pacing.next(config, now);
+        pacing.committed(3_000_000);
+        int reduced = pacing.next(config, now + 16_000_000);
+        check(reduced < before, "an expensive upload reduces the next frame's budget");
+        check(pacing.next(config, now + 32_000_000) > reduced, "the budget recovers when frames are stable");
+        var area = new CacheStorage.Area(0, 8, 0, 67, -4, 19, 16);
+        var view = new ViewPriority(1, 0, 0);
+        check(view.penalty(SectionPos.asLong(32, 8, 0), area) == 0
+                && view.penalty(SectionPos.asLong(-32, 8, 0), area) > 0, "the facing direction is prioritized");
+    }
+
+    private static void adjacentUploads() {
+        var copies = new AdjacentCopies();
+        var calls = new ArrayList<String>();
+        AdjacentCopies.Copy copy = (source, target, from, to, bytes) ->
+                calls.add(source + ":" + target + ":" + from + ":" + to + ":" + bytes);
+        copies.enqueue(1, 2, 0, 128, 64, copy);
+        copies.enqueue(1, 2, 64, 192, 32, copy);
+        copies.enqueue(1, 2, 100, 224, 16, copy);
+        copies.enqueue(1, 3, 116, 240, 16, copy);
+        copies.flush();
+        check(calls.equals(java.util.List.of("1:2:0:128:96", "1:2:100:224:16", "1:3:116:240:16")),
+                "only consecutive copies with contiguous ranges and matching buffers are merged");
+    }
+
+    private static void videoSettings(Path root) throws IOException {
+        var file = root.resolve("settings.json");
+        Files.writeString(file, "{\"vramMiB\": 9999, \"enabled\": false}");
+        var value = CacheSettings.read(file);
+        check(!value.enabled() && value.vramMiB() == 2048, "old settings and slider bounds");
+        check(value.diskMiB() == CacheSettings.DEFAULT.diskMiB(), "missing settings keep their defaults");
+        CacheSettings.write(file, value);
+        check(value.equals(CacheSettings.read(file)), "settings saved and loaded");
+
+        var builder = new net.caffeinemc.mods.sodium.client.config.builder.ConfigBuilderImpl(
+                id -> new net.caffeinemc.mods.sodium.client.config.ConfigManager.ModMetadata("Nvidium Terrain Cache", "0.2.0"),
+                "nvidium_terrain_cache");
+        new CacheOptions().register(builder, value);
+        var panel = builder.build().iterator().next();
+        int controls = panel.pages().stream().flatMap(page -> page.groups().stream())
+                .mapToInt(group -> group.options().size()).sum();
+        check(controls == 11, "Sodium configuration panel registers all eleven options");
+    }
+
+    private static final class FakeTerrain implements TerrainAccess {
+        private final HashSet<Long> installed = new HashSet<>();
+        private CacheSession session;
+
+        @Override
+        public int ntc$quadBytes() { return QUAD_BYTES; }
+
+        @Override
+        public void ntc$bind(CacheSession session) { this.session = session; }
+
+        @Override
+        public boolean ntc$restore(long key, Mesh mesh) { return installed.add(key); }
+
+        @Override
+        public void ntc$remove(long key) {
+            installed.remove(key);
+            session.removed(key);
+        }
+    }
+
+    private static Mesh mesh(int quads, int seed) {
+        byte[] vertices = new byte[quads * QUAD_BYTES];
+        new Random(seed).nextBytes(vertices);
+        return new Mesh(0x00f0f0f0, new int[]{quads, 0, 0, 0, 0, 0, 0}, vertices);
+    }
+
+    private static void equivalent(Mesh expected, Mesh actual) {
+        check(actual != null && expected.bounds() == actual.bounds()
+                && Arrays.equals(expected.counts(), actual.counts())
+                && Arrays.equals(expected.vertices(), actual.vertices()), "mesh contents");
+    }
+
+    private static void check(boolean passed, String description) {
+        if (!passed) throw new AssertionError(description);
+    }
+}

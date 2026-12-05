@@ -1,0 +1,11 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "io.github.nvidiumterraincache.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "RendererMixin", "SectionManagerMixin", "BlockAtlasAccessor", "SodiumWorld",
+    "SodiumSections", "RegionManagerAccessor", "ArenaAccessor", "UploadStreamMixin"
+  ],
+  "injectors": {"defaultRequire": 1}
+}
