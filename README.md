@@ -1,29 +1,73 @@
 # Nvidium Terrain Cache
 
-Complemento cliente para Fabric y Minecraft Java 26.3. Instala el JAR del complemento en `mods/` junto a los JAR oficiales de **Nvidium 0.4.4-beta8-26.3**, **Sodium 0.9.3+mc26.3** y **Fabric API**. El proyecto se compiló con Java 25 y Fabric Loader 0.19.3. La restauración requiere que Nvidium esté activo y detecte una GPU compatible.
+**Persistent terrain meshes for Minecraft Java 26.3, Fabric, and Nvidium.**
 
-## Uso
+Explore a world, leave, and come back to terrain you have already seen. The addon saves terrain meshes during play and progressively restores them when you rejoin a local world or switch dimensions. Sodium's live terrain replaces each cached section as it finishes building.
 
-Explora una partida local con Nvidium activo. El complemento guarda las mallas opacas y con recorte alfa mientras juegas. Al reentrar o volver a una dimensión, lee primero las regiones cercanas y sube las secciones en tandas. Cuando Sodium termina una compilación real, Nvidium la muestra en lugar de la malla provisional. Las transparencias como agua y vidrio aparecen con la compilación normal. Esta versión admite partidas locales.
+[Download Beta 1.0](https://github.com/RayXadaX/nvidium-persistent-terrain/releases/tag/v1.0.0-beta.1)
 
-Para recuperar terreno más allá de la distancia de Minecraft, amplía **Region Keep Distance** en las opciones de Nvidium. La restauración usa ese alcance hasta 128 chunks, dentro del presupuesto de memoria, y busca en toda la altura de la dimensión. Con la opción **Vanilla**, la restauración se limita a la distancia normal de Minecraft.
+![View over a forest in Minecraft 26.3 from the Nvidium Terrain Cache test world](docs/images/terrain-cache.png)
 
-## Ajustes de vídeo
+## Installation
 
-En **Opciones → Ajustes de vídeo → Caché de Nvidium** puedes ajustar el alcance, activar las subidas adaptativas, priorizar la cámara y reservar memoria para dimensiones recientes. Los valores iniciales son **144 MiB de RAM**, **384 MiB de VRAM provisional**, **1 GiB de disco por mundo** y hasta **1024 KiB de subida por fotograma**. El límite efectivo de VRAM también respeta una cuarta parte del presupuesto de Nvidium. Aplicar los ajustes actualiza `config/nvidium-terrain-cache.json`.
+Put the addon JAR and the following dependencies in your instance's `mods` folder:
 
-Activa **Estadísticas de rendimiento (F3)** para ver la latencia hasta la primera subida, el tiempo de frame p95/p99 y la VRAM provisional. Al salir se registran los accesos a RAM y disco, las escrituras y las que se descartaron por presión de memoria.
+| Requirement | Version |
+| --- | --- |
+| Minecraft Java Edition | 26.3 |
+| Java | 25 |
+| Fabric Loader | 0.19.3 or newer |
+| Fabric API | A build for Minecraft 26.3 |
+| Sodium | `0.9.3+mc26.3` |
+| Nvidium | `0.4.4-beta8-26.3` |
+| Graphics hardware | An NVIDIA GPU supported by Nvidium |
 
-La caché de cada mundo está en `<carpeta del mundo>/nvidium-terrain-cache/`. La versión 0.3 usa dos lectores independientes de un escritor. Añade al archivo de cada región solo los datos de las secciones que cambiaron y publica un nuevo índice con suma de comprobación. Si un guardado se interrumpe, puede recuperar el índice anterior. Los datos obsoletos se compactan en segundo plano.
+Install the official Sodium and Nvidium JARs alongside this client addon. Sodium Extra is optional. The tested Sodium Extra `0.9.6+mc26.3` requires Fabric Loader `0.20.1` or newer.
 
-La 0.3 lee archivos de caché de las versiones 0.1 y 0.2 y los convierte individualmente al volver a escribirlos. Las versiones anteriores no pueden leer las regiones ya convertidas. DEFLATE es el valor inicial. **Compresión rápida (LZ4)** cambia el códec de las nuevas escrituras y los archivos pueden contener ambos códecs.
+## Using the cache
 
-## Desarrollo
+1. Enter a local world with Nvidium active and explore normally.
+2. Save and quit, then rejoin. Nearby terrain and sections in your view are prioritized while the world loads.
+3. To restore previously explored terrain beyond Minecraft's render distance, raise **Region Keep Distance** in Nvidium's video settings. The addon uses that range subject to its own distance and memory limits.
 
-Usa `gradlew.bat build` en Windows o `./gradlew build` en Linux. La tarea comprueba el almacenamiento y produce el complemento en `build/libs/`. `gradlew.bat runClient` arranca una instancia de desarrollo con las dependencias oficiales. Los mensajes de apertura y cierre de la caché se registran en `latest.log` con el nombre **Nvidium Terrain Cache**.
+Beta 1.0 supports **local worlds**. It caches opaque and cutout terrain such as stone and leaves. Water, glass, and other translucent terrain appear as Sodium rebuilds the sections. Cached terrain can briefly reflect an earlier visit until the live mesh replaces it.
 
-`gradlew.bat compressionBenchmark` compara los códecs sobre una muestra de archivos antiguos en modo de solo lectura. Para indicar otra caché, configura la propiedad Gradle `benchmarkCacheDir`.
+## Features
 
-Para validar el render en una GPU compatible, explora una zona, cierra y reabre el mundo, y cruza de ida y vuelta por un portal. Comprueba que se restauran secciones, que las reconstrucciones de Sodium reemplazan terreno modificado y que las mallas de una dimensión no aparecen en la otra.
+- Captures meshes already in CPU memory while you explore. The cache avoids GPU readback at world exit.
+- Prefetches spatial regions on two read workers and writes on a separate worker. New data is appended for changed sections, and obsolete data is compacted in the background.
+- Uses checksummed section payloads and alternating index snapshots so an interrupted write can fall back to the previous committed index.
+- Restores across the full height of the dimension. View-aware priority and adaptive GPU uploads spread the work over multiple frames.
+- Groups contiguous GPU copies and reserves part of its RAM budget for terrain near recent dimension exits.
 
-La implementación de la geometría usa el formato interno de la rama 26.3 de [Nvidium](https://github.com/MCRcortex/nvidium/tree/e1d4d0c). [NviCache](https://github.com/kimberlitex/nvicache) sirvió como referencia para el diseño de la persistencia. Licencia LGPL-3.0-only.
+## Video settings
+
+Find **Nvidium Cache** in Sodium's video settings. The page includes switches for the cache, camera priority, adaptive uploads, memory retention across dimensions, and F3 statistics.
+
+| Limit | Default |
+| --- | ---: |
+| Maximum restore distance | 128 chunks, subject to Nvidium's retention setting |
+| Cache RAM | 144 MiB |
+| Provisional mesh VRAM | 384 MiB, capped at one-quarter of Nvidium's geometry budget |
+| Disk cache per world | 1 GiB |
+| Cache upload per frame | Up to 1 MiB. A larger section can upload on its own |
+
+**Fast compression (LZ4)** trades disk space for faster compression and decompression. DEFLATE is the default. Changing the option affects new writes, and both codecs can coexist in the same region.
+
+Settings are stored in `config/nvidium-terrain-cache.json`. Each local world stores its cache under `<world>/nvidium-terrain-cache/`. Regions from the 0.1 and 0.2 builds can be read and are upgraded individually when rewritten. Older builds recreate the regions already converted to the new format.
+
+## Validation and development
+
+On an RTX 4070 Laptop GPU, a test run on a copy of the development world restored **7,827 sections**, including **5,420 beyond the vanilla render distance**. The first distant mesh was uploaded **484 ms after the cache session opened**. This is a single-run measurement of cache restoration.
+
+| Task | Windows | Linux or macOS |
+| --- | --- | --- |
+| Build and run the checks | `gradlew.bat build` | `./gradlew build` |
+| Launch the Fabric development client | `gradlew.bat runClient` | `./gradlew runClient` |
+| Compare compression codecs | `gradlew.bat compressionBenchmark` | `./gradlew compressionBenchmark` |
+
+The build writes the addon JAR to `build/libs/`. The compression benchmark reads a sample of legacy regions from the path configured by the `benchmarkCacheDir` Gradle property. On a running client, enable **Performance statistics (F3)** to see restoration timing, provisional VRAM use, and p95/p99 frame times.
+
+## Credits and license
+
+[NviCache by KimberliteX](https://github.com/kimberlitex/nvicache) inspired the persistent geometry cache. This implementation targets the [Nvidium 26.3 renderer](https://github.com/MCRcortex/nvidium/tree/e1d4d0c) and Sodium's Fabric configuration API. The project is distributed under the [GNU LGPL 3.0](LICENSE.txt).
