@@ -28,7 +28,14 @@ public final class CacheSession {
     private record Request(Region region, int cursor) {}
     private record PendingRead(Request request, CompletableFuture<CacheStorage.Batch> result) {}
 
-    private final CacheIdentity identity;
+    final CacheIdentity identity;
+    static CacheSession active;
+    BasePins.Pin pin;
+    long restoredCount() { return restored; }
+    long limitMiB;
+    long usedMiB() { return gpuBytes >> 20; }
+    int radius() { return radius; }
+
     private final TerrainAccess terrain;
     private final int minY;
     private final int maxY;
@@ -91,7 +98,8 @@ public final class CacheSession {
         int frameBytes = pacing.next(settings, start);
         int normalRadius = Math.clamp(renderDistance, 2, MAX_RADIUS);
         int requestedRadius = Math.min(settings.radius(), restoreRadius(normalRadius, nvidiumKeepDistance));
-        if (!planned || requestedRadius != radius || Math.abs(cameraX - x) >= 3
+        if (!planned || area.pin() != pin || area.baseRadius() != settings.baseRadius()
+                || requestedRadius != radius || Math.abs(cameraX - x) >= 3
                 || normalRadius != area.vanillaRadius() || Math.abs(cameraZ - z) >= 3
                 || Math.abs(cameraY - y) >= 8) {
             view = direction;
@@ -107,6 +115,7 @@ public final class CacheSession {
         if (catalog != null && catalog.isDone()) finishCatalog();
         while (!reading.isEmpty() && reading.peek().result.isDone()) finishRead(reading.remove());
         long gpuLimit = Math.min(settings.vramMiB(), Math.max(0L, availableMiB) / 4) * 1024 * 1024;
+        limitMiB = gpuLimit >> 20;
         if (!gpuAvailable || gpuBytes > gpuLimit) {
             if (start - lastEviction >= 40_000_000L && evict(Double.NEGATIVE_INFINITY)) lastEviction = start;
             return false;
@@ -293,7 +302,7 @@ public final class CacheSession {
         displaced.removeIf((long key) -> !near(key, radius + 3));
 
         if (catalog != null) catalog.cancel(false);
-        area = new CacheStorage.Area(x, y, z, radius, minY, maxY, normalRadius);
+        area = new CacheStorage.Area(x, y, z, radius, minY, maxY, normalRadius, pin, CacheSettings.get().baseRadius());
         var displacedEntries = displaced.iterator();
         while (displacedEntries.hasNext()) {
             long key = displacedEntries.nextLong();
@@ -311,6 +320,7 @@ public final class CacheSession {
     }
 
     void close(boolean removeProvisional) {
+        if (active == this) active = null;
         cancelReads();
         if (catalog != null) catalog.cancel(false);
         requests.clear();

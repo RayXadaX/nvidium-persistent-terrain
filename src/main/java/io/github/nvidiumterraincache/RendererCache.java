@@ -17,6 +17,7 @@ public final class RendererCache {
     private static final Logger LOGGER = LoggerFactory.getLogger("Nvidium Terrain Cache");
     private final TerrainAccess terrain;
     private ClientLevel owner;
+    private String dimension;
     private Object atlasLayout;
     private CacheSession session;
     private boolean disabled;
@@ -40,7 +41,15 @@ public final class RendererCache {
             return;
         }
         if (level == null || !client.isLocalServer() || client.getSingleplayerServer() == null) return;
-        owner = level;
+        if (owner == null) {
+            owner = level;
+            dimension = level.dimension().identifier().toString();
+        }
+        if (!CacheSettings.get().allows(dimension)) {
+            close(true);
+            atlasLayout = null;
+            return;
+        }
         try {
             var atlas = CacheIdentity.blockAtlas(client);
             if (atlas.ntc$sprites() == atlasLayout || atlas.ntc$sprites().isEmpty()) return;
@@ -49,6 +58,12 @@ public final class RendererCache {
             var identity = CacheIdentity.create(client, level, terrain.ntc$quadBytes(), atlas);
             if (identity != null) {
                 session = new CacheSession(identity, terrain, level.getMinSectionY(), level.getMaxSectionY());
+                try {
+                    session.pin = BasePins.bind(identity, dimension);
+                } catch (java.io.IOException e) {
+                    LOGGER.warn("Cannot read protected terrain settings", e);
+                }
+                CacheSession.active = session;
                 terrain.ntc$bind(session);
             }
         } catch (RuntimeException exception) {

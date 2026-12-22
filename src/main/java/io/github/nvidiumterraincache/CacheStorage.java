@@ -36,7 +36,12 @@ final class CacheStorage {
     record Item(long key, Mesh mesh) {}
     record Batch(List<Item> items, int cursor) {}
     record Counters(long ramHits, long diskHits, long writtenBytes, long regionWrites, long droppedWrites) {}
-    record Area(int x, int y, int z, int radius, int minY, int maxY, int vanillaRadius) {
+    record Area(int x, int y, int z, int radius, int minY, int maxY, int vanillaRadius,
+                BasePins.Pin pin, int baseRadius) {
+        Area(int x, int y, int z, int radius, int minY, int maxY, int vanillaRadius) {
+            this(x, y, z, radius, minY, maxY, vanillaRadius, null, 0);
+        }
+
         List<Integer> slots(Region region) {
             var slots = new ArrayList<Integer>();
             for (int slot = 0; slot < 256; slot++) {
@@ -50,11 +55,13 @@ final class CacheStorage {
         }
 
         long priority(long key) {
-            return CacheIdentity.distanceSquared(key, x, y, z);
+            long d = CacheIdentity.distanceSquared(key, x, y, z);
+            return pin != null && pin.contains(key, baseRadius) ? d / 4 : d;
         }
 
         long priority(Region region) {
-            return region.distanceSquared(x, y, z);
+            long d = region.distanceSquared(x, y, z);
+            return pin != null && pin.intersects(region, baseRadius) ? d / 4 : d;
         }
     }
     private record DiskEntry(Path path, long modified, long bytes) {}
@@ -392,12 +399,27 @@ final class CacheStorage {
         });
     }
 
+    static CompletableFuture<Long> diskUsage(Path root, boolean clearUnprotected) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return trimTo(root, clearUnprotected ? 0 : Long.MAX_VALUE);
+            } catch (IOException e) {
+                throw new java.util.concurrent.CompletionException(e);
+            }
+        }, WRITER);
+    }
+
     private static void trimDisk(Path root, boolean force) throws IOException {
         if (!Files.isDirectory(root)) return;
         long now = System.nanoTime();
         Long last = LAST_TRIM.get(root);
         if (!force && last != null && now - last < TimeUnit.SECONDS.toNanos(10)) return;
         LAST_TRIM.put(root, now);
+        trimTo(root, CacheSettings.get().diskMiB() * (long) MIB);
+    }
+
+    static long trimTo(Path root, long limit) throws IOException {
+        if (!Files.isDirectory(root)) return 0;
         var files = new ArrayList<DiskEntry>();
         long bytes = 0;
         try (var entries = Files.find(root, 2, (path, attrs) -> attrs.isRegularFile()
@@ -414,12 +436,19 @@ final class CacheStorage {
                 files.add(new DiskEntry(path, Files.getLastModifiedTime(path).toMillis(), size));
             }
         }
+        if (bytes <= limit) return bytes;
         files.sort(Comparator.comparingLong(DiskEntry::modified));
-        long limit = CacheSettings.get().diskMiB() * (long) MIB;
-        for (DiskEntry file : files) {
-            if (bytes <= limit) break;
-            RegionFile.delete(file.path);
-            bytes -= file.bytes;
+        synchronized (BasePins.class) {
+            var pins = BasePins.load(root);
+            int radius = CacheSettings.get().baseRadius();
+            for (DiskEntry file : files) {
+                if (bytes <= limit) break;
+                if (BasePins.protectedFile(file.path, pins, radius)) continue;
+                RegionFile.delete(file.path);
+                bytes -= file.bytes;
+            }
         }
+        // If the protected regions alone exceed the budget, preserve them.
+        return bytes;
     }
 }

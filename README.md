@@ -42,17 +42,25 @@ Beta 1.0 supports **local worlds**. It caches opaque and cutout terrain such as 
 
 ## Video settings
 
-Find **Nvidium Cache** in Sodium's video settings. The page includes switches for the cache, camera priority, adaptive uploads, memory retention across dimensions, and F3 statistics.
+Open **Persistent Terrain** in Sodium's video settings. New installations start on Balanced. Existing settings use Custom to preserve manual limits. Automatic selects a profile from the Java heap and CPU count. Select Custom for manual distance, speed, memory and frame pacing in **Advanced terrain settings**. Impact labels are estimates.
+
+Enable persistence independently for the Overworld, Nether, End and other dimensions. These switches apply across local worlds. Disabling a dimension stops capture and restoration there. Normal Nvidium rendering continues. Unprotected files remain eligible for cleanup.
+
+### Protecting a base
+
+Stand at your base in a local world with persistence active. Open **Manage base and storage**, then **Set base center here**. A world can have one center per dimension. Moving it or removing protection takes effect immediately. The shared radius defaults to 16 chunks and applies at all heights. Centers are saved in `<world>/nvidium-terrain-cache/bases.json`.
+
+The cache prioritizes saved sections inside the circle when in range. It does not force chunks to load or keep distant meshes on the GPU. Live terrain still updates the saved meshes. Disk cleanup keeps whole regions overlapping each base, even if those files alone exceed the budget. The confirmation button clears unprotected disk files across the current world. Active terrain may be saved again.
 
 | Limit | Default |
 | --- | ---: |
-| Maximum restore distance | 128 chunks, subject to Nvidium's retention setting |
+| Maximum restore distance | 64 chunks, subject to Nvidium's retention setting |
 | Cache RAM | 144 MiB |
 | Provisional mesh VRAM | 384 MiB, capped at one-quarter of Nvidium's geometry budget |
 | Disk cache per world | 1 GiB |
 | Cache upload per frame | Up to 1 MiB. A larger section can upload on its own |
 
-**Fast compression (LZ4)** trades disk space for faster compression and decompression. DEFLATE is the default. Changing the option affects new writes, and both codecs can coexist in the same region.
+**Faster saves (LZ4)** trades disk space for faster compression and decompression. DEFLATE is the default. Changing the option affects new writes, and both codecs can coexist in the same region.
 
 Settings are stored in `config/nvidium-terrain-cache.json`. Each local world stores its cache under `<world>/nvidium-terrain-cache/`. Regions from the 0.1 and 0.2 builds can be read and are upgraded individually when rewritten. Older builds recreate the regions already converted to the new format.
 

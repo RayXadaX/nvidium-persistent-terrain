@@ -36,6 +36,7 @@ public final class StorageChecks {
             uploadPressure();
             adjacentUploads();
             videoSettings(root);
+            protection(root.resolve("bases"));
             System.out.println("Terrain cache storage and session checks passed");
         } finally {
             // Clean only paths created by this check.
@@ -338,7 +339,40 @@ public final class StorageChecks {
         var panel = builder.build().iterator().next();
         int controls = panel.pages().stream().flatMap(page -> page.groups().stream())
                 .mapToInt(group -> group.options().size()).sum();
-        check(controls == 11, "Sodium configuration panel registers all eleven options");
+        check(controls == 18, "Sodium configuration panel registers all options");
+    }
+
+    private static void protection(Path root) throws Exception {
+        String dimension = "minecraft:overworld";
+        String folder = "a".repeat(64);
+        Path overworld = Files.createDirectories(root.resolve(folder));
+        Path nether = Files.createDirectories(root.resolve("b".repeat(64)));
+        var pin = new BasePins.Pin(folder, -1, 0);
+        BasePins.set(root, dimension, pin);
+        var same = BasePins.load(root).get(dimension);
+        check(pin.equals(same), "negative base coordinates persist");
+        long edge = SectionPos.asLong(15, -3, 0);
+        check(pin.contains(edge, 16) && !pin.contains(SectionPos.asLong(15, 2, 1), 16),
+                "circular protection across heights");
+        var area = new CacheStorage.Area(20, 0, 0, 64, -4, 19, 5, pin, 16);
+        check(area.priority(SectionPos.asLong(15, 0, 0)) < area.priority(SectionPos.asLong(25, 0, 0)),
+                "base wins at equal distances");
+        Path keep = Files.write(overworld.resolve(Region.of(edge).filename()), new byte[10]);
+        Path away = Files.write(overworld.resolve("9_0_9.ntc"), new byte[20]);
+        Path other = Files.write(nether.resolve(keep.getFileName()), new byte[30]);
+        check(CacheStorage.trimTo(root, 1) == 10 && Files.exists(keep)
+                && !Files.exists(away) && !Files.exists(other), "only the pinned dimension survives pressure");
+        BasePins.set(root, dimension, null);
+        check(CacheStorage.trimTo(root, 0) == 0 && !Files.exists(keep), "unpin allows cleanup");
+        Path cfg = root.resolve("test.json");
+        Files.writeString(cfg, "{\"nether\":false,\"other\":false,\"radius\":77}");
+        var old = CacheSettings.read(cfg);
+        check(old.effective().radius() == 77 && old.profile() == CacheSettings.Profile.CUSTOM,
+                "existing settings keep manual limits");
+        check(old.allows(dimension) && old.allows("minecraft:the_end")
+                && !old.allows("minecraft:the_nether") && !old.allows("example:moon"),
+                "dimension filters are independent");
+        check(CacheSettings.DEFAULT.effective().radius() == 64, "balanced preset");
     }
 
     private static final class FakeTerrain implements TerrainAccess {
