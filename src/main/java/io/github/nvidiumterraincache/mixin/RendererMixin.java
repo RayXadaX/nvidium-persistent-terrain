@@ -1,6 +1,6 @@
 package io.github.nvidiumterraincache.mixin;
 
-import com.mojang.renderpearl.api.textures.GpuSampler;
+import com.mojang.renderpearl.frontend.FrontendRenderPass;
 import io.github.nvidiumterraincache.CacheUploadAccess;
 import io.github.nvidiumterraincache.RendererCache;
 import io.github.nvidiumterraincache.TerrainAccess;
@@ -19,7 +19,10 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import java.util.ArrayList;
+
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import net.minecraft.client.gui.components.debug.DebugFact;
 
 @Mixin(value = NvidiumWorldRenderer.class, remap = false)
 public abstract class RendererMixin {
@@ -38,9 +41,9 @@ public abstract class RendererMixin {
     }
 
     @Inject(method = "renderFrame", at = @At("HEAD"))
-    private void ntc$beforeRender(TerrainRenderPass pass, Viewport viewport, FogParameters fog,
+    private void ntc$beforeRender(TerrainRenderPass pass, FrontendRenderPass renderPass, Viewport viewport, FogParameters fog,
                                   ChunkRenderMatrices matrices, double x, double y, double z,
-                                  GpuSampler sampler, CallbackInfo callback) {
+                                  CallbackInfo callback) {
         // Leave headroom for Sodium's normal uploads and Nvidium's own eviction threshold.
         boolean room = sectionManager.terrainAreana.getUsedMB() + 128 < getMaxGeometryMemory();
         if (ntc$cache.render(x, y, z, getMaxGeometryMemory(), room)) {
@@ -53,8 +56,8 @@ public abstract class RendererMixin {
     }
 
     @Inject(method = "addDebugInfo", at = @At("TAIL"))
-    private void ntc$debug(ArrayList<String> lines, CallbackInfo callback) {
-        ntc$cache.debugInfo(lines);
+    private void ntc$debug(BiConsumer<String, Consumer<DebugFact>> addFact, CallbackInfo callback) {
+        ntc$cache.debugInfo((name, value) -> addFact.accept(name, fact -> fact.value(value)));
     }
 
     @Inject(method = "delete", at = @At("HEAD"))

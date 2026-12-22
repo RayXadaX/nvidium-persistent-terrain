@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.function.BiConsumer;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.LongPredicate;
@@ -337,10 +338,10 @@ public final class CacheSession {
         pacing.committed(elapsedNs);
     }
 
-    void debugInfo(List<String> lines) {
+    void debugInfo(BiConsumer<String, String> lines) {
         if (!CacheSettings.get().statistics()) return;
-        lines.add("Terrain cache: " + restored + " restored, " + gpuBytes / (1024 * 1024)
+        lines.accept("Terrain cache", restored + " restored, " + gpuBytes / (1024 * 1024)
                 + " MiB provisional, " + pacing.latency());
-        lines.add("Terrain cache: " + pacing.frameStats());
+        lines.accept("Terrain frames", pacing.frameStats());
     }
 }

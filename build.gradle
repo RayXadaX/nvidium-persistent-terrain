@@ -1,9 +1,9 @@
 plugins {
-    id 'net.fabricmc.fabric-loom' version '1.17-SNAPSHOT'
+    id 'net.fabricmc.fabric-loom' version '1.20.2'
 }
 
 group = 'io.github.nvidiumterraincache'
-version = '1.0.0-beta.1+mc26.3'
+version = '1.0.0-beta.1+mc26.4.1'
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25
@@ -17,11 +17,11 @@ repositories {
 }
 
 dependencies {
-    minecraft 'com.mojang:minecraft:26.3'
-    implementation "net.fabricmc:fabric-loader:${providers.gradleProperty('fabricLoaderVersion').getOrElse('0.19.3')}"
-    implementation 'net.caffeinemc:sodium-fabric:0.9.3+mc26.3'
-    implementation 'maven.modrinth:SfMw2IZN:acRsteF6'
-    implementation 'net.fabricmc.fabric-api:fabric-api:0.160.6+26.3'
+    minecraft 'com.mojang:minecraft:26.4.1'
+    implementation "net.fabricmc:fabric-loader:${providers.gradleProperty('fabricLoaderVersion').getOrElse('0.20.1')}"
+    implementation 'net.caffeinemc:sodium-fabric:0.9.4+mc26.4'
+    implementation 'maven.modrinth:SfMw2IZN:76ySPRdF'
+    implementation 'net.fabricmc.fabric-api:fabric-api:0.170.1+26.4.1'
 }
 
 processResources {

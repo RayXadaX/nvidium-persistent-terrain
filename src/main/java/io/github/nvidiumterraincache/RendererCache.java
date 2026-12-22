@@ -10,7 +10,8 @@ import net.minecraft.core.SectionPos;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.List;
+
+import java.util.function.BiConsumer;
 
 public final class RendererCache {
     private static final Logger LOGGER = LoggerFactory.getLogger("Nvidium Terrain Cache");
@@ -79,7 +80,7 @@ public final class RendererCache {
         if (session != null) session.committed(elapsedNs);
     }
 
-    public void debugInfo(List<String> lines) {
+    public void debugInfo(BiConsumer<String, String> lines) {
         if (session != null) session.debugInfo(lines);
     }
 

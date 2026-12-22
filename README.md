@@ -1,10 +1,10 @@
 # Nvidium Terrain Cache
 
-**Persistent terrain meshes for Minecraft Java 26.3, Fabric, and Nvidium.**
+**Persistent terrain meshes for Minecraft Java 26.4.1, Fabric, and Nvidium.**
 
 Explore a world, leave, and come back to terrain you have already seen. The addon saves terrain meshes during play and progressively restores them when you rejoin a local world or switch dimensions. Sodium's live terrain replaces each cached section as it finishes building.
 
-[Download Beta 1.0](https://github.com/RayXadaX/nvidium-persistent-terrain/releases/tag/v1.0.0-beta.1)
+[Previous release for 26.3](https://github.com/RayXadaX/nvidium-persistent-terrain/releases/tag/v1.0.0-beta.1)
 
 ![View over a forest in Minecraft 26.3 from the Nvidium Terrain Cache test world](docs/images/terrain-cache.png)
 
@@ -14,15 +14,15 @@ Put the addon JAR and the following dependencies in your instance's `mods` folde
 
 | Requirement | Version |
 | --- | --- |
-| Minecraft Java Edition | 26.3 |
+| Minecraft Java Edition | 26.4.1 |
 | Java | 25 |
-| Fabric Loader | 0.19.3 or newer |
-| Fabric API | A build for Minecraft 26.3 |
-| Sodium | `0.9.3+mc26.3` |
-| Nvidium | `0.4.4-beta8-26.3` |
+| Fabric Loader | 0.20.1 or newer |
+| Fabric API | 0.170.1+26.4.1 |
+| Sodium | `0.9.4+mc26.4` |
+| Nvidium | `0.4.5-beta1-26.4` |
 | Graphics hardware | An NVIDIA GPU supported by Nvidium |
 
-Install the official Sodium and Nvidium JARs alongside this client addon. Sodium Extra is optional. The tested Sodium Extra `0.9.6+mc26.3` requires Fabric Loader `0.20.1` or newer.
+Install the official Sodium and Nvidium JARs alongside this client addon. Select OpenGL as the graphics backend and restart Minecraft. Nvidium initializes on the OpenGL device. Expect a fresh terrain cache after upgrading because the cache identity includes Minecraft and dependency versions.
 
 ## Using the cache
 
@@ -58,7 +58,7 @@ Settings are stored in `config/nvidium-terrain-cache.json`. Each local world sto
 
 ## Validation and development
 
-On an RTX 4070 Laptop GPU, a test run on a copy of the development world restored **7,827 sections**, including **5,420 beyond the vanilla render distance**. The first distant mesh was uploaded **484 ms after the cache session opened**. This is a single-run measurement of cache restoration.
+In the original 26.3 test on an RTX 4070 Laptop GPU, a test run on a copy of the development world restored **7,827 sections**, including **5,420 beyond the vanilla render distance**. The first distant mesh was uploaded **484 ms after the cache session opened**. This is a single-run measurement of cache restoration.
 
 | Task | Windows | Linux or macOS |
 | --- | --- | --- |
@@ -70,4 +70,4 @@ The build writes the addon JAR to `build/libs/`. The compression benchmark reads
 
 ## Credits and license
 
-[NviCache by KimberliteX](https://github.com/kimberlitex/nvicache) inspired the persistent geometry cache. This implementation targets the [Nvidium 26.3 renderer](https://github.com/MCRcortex/nvidium/tree/e1d4d0c) and Sodium's Fabric configuration API. The project is distributed under the [GNU LGPL 3.0](LICENSE.txt).
+[NviCache by KimberliteX](https://github.com/kimberlitex/nvicache) inspired the persistent geometry cache. This implementation targets the [Nvidium 26.4.1 renderer](https://github.com/MCRcortex/nvidium/tree/d593635) and Sodium's Fabric configuration API. The project is distributed under the [GNU LGPL 3.0](LICENSE.txt).
