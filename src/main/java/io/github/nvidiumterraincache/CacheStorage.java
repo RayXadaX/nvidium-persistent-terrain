@@ -204,7 +204,7 @@ final class CacheStorage {
     }
 
     static CompletableFuture<Batch> read(CacheIdentity identity, Region region, Area area, int cursor) {
-        return CompletableFuture.supplyAsync(() -> readBatch(identity, region, area.slots(region), cursor), READERS);
+        return CompletableFuture.supplyAsync(() -> readBatch(identity, region, area, cursor), READERS);
     }
 
     static CompletableFuture<List<Region>> regions(CacheIdentity identity, Area area) {
@@ -239,7 +239,8 @@ final class CacheStorage {
         });
     }
 
-    private static Batch readBatch(CacheIdentity identity, Region region, List<Integer> slots, int cursor) {
+    private static Batch readBatch(CacheIdentity identity, Region region, Area area, int cursor) {
+        var slots = area.slots(region);
         Path file = identity.directory().resolve(region.filename());
         var items = new ArrayList<Item>();
         int bytes = 0;
@@ -259,7 +260,7 @@ final class CacheStorage {
                 try {
                     Mesh mesh = lookup(new Key(identity, section), archive, slot, revisionSlot, snapshot);
                     if (mesh != null) {
-                        items.add(new Item(section, mesh));
+                        items.add(new Item(section, TranslucentOrder.prepare(mesh, identity.quadBytes(), section, area)));
                         bytes += mesh.vertices().length;
                     }
                 } catch (IOException exception) {

@@ -59,6 +59,8 @@ public final class CacheSession {
     private long gpuBytes;
     private long restored;
     private long restoredBeyondVanilla;
+    private long translucentSections;
+    private long distantTranslucentSections;
     private int readSequence;
     private ViewPriority view = ViewPriority.NONE;
     private long lastOrder;
@@ -155,6 +157,10 @@ public final class CacheSession {
                 bytes += size;
                 count++;
                 restored++;
+                if (mesh.translucent() != 0) {
+                    translucentSections++;
+                    if (!near(key, normalRadius)) distantTranslucentSections++;
+                }
                 pacing.uploaded(!near(key, normalRadius));
                 if (restored == 1) LOGGER.info("Restoring cached terrain within {} chunks in this dimension", radius);
                 if (!near(key, normalRadius) && ++restoredBeyondVanilla == 1) {
@@ -331,6 +337,8 @@ public final class CacheSession {
         CacheStorage.flushSoon();
         LOGGER.info("Closed Nvidium terrain cache after restoring {} sections ({} beyond vanilla distance)",
                 restored, restoredBeyondVanilla);
+        LOGGER.info("Restored {} sections with translucency ({} beyond vanilla distance)",
+                translucentSections, distantTranslucentSections);
         if (CacheSettings.get().statistics()) {
             var counters = CacheStorage.counters();
             LOGGER.info("Terrain cache: {}; {}; RAM hits {}; disk hits {}; written {} KiB across {} regions; dropped writes {}",

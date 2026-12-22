@@ -30,7 +30,7 @@ Install the official Sodium and Nvidium JARs alongside this client addon. Select
 2. Save and quit, then rejoin. Nearby terrain and sections in your view are prioritized while the world loads.
 3. To restore previously explored terrain beyond Minecraft's render distance, raise **Region Keep Distance** in Nvidium's video settings. The addon uses that range subject to its own distance and memory limits.
 
-Beta 1.0 supports **local worlds**. It caches opaque and cutout terrain such as stone and leaves. Water, glass, and other translucent terrain appear as Sodium rebuilds the sections. Cached terrain can briefly reflect an earlier visit until the live mesh replaces it.
+Beta 1.0 supports **local worlds**. It caches opaque, cutout and translucent geometry, including water and stained glass. Existing regions remain readable. Revisit old areas within normal render distance once to capture missing transparency. Cached translucent quads are sorted back to front per section at read time using the camera section center. Overlapping surfaces can differ from live Sodium sorting as you move. Cached terrain can briefly reflect an earlier visit until the live mesh replaces it.
 
 ## Features
 

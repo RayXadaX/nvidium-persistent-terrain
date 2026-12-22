@@ -30,6 +30,7 @@ public final class StorageChecks {
             interruptedCommit(root);
             compactWhileReading(root);
             invalidPayload();
+            translucentRoundTrip(root);
             partitionsAndPaging(root);
             warmOverlay(root);
             provisionalLifetime(root);
@@ -197,6 +198,45 @@ public final class StorageChecks {
                 throw new java.util.concurrent.CompletionException(exception);
             }
         });
+    }
+
+    private static void translucentRoundTrip(Path root) throws Exception {
+        for (int stride : new int[]{64, 80}) {
+            byte[] vertices = new byte[3 * stride];
+            var buffer = ByteBuffer.wrap(vertices).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            for (int v = 0; v < 4; v++) {
+                int offset = stride + v * stride / 4;
+                if (stride == 64) buffer.putShort(offset, (short) (20 * 2048));
+                else buffer.putInt(offset, 640);
+            }
+            vertices[2 * stride] = 42;
+            var mixed = new Mesh(1, new int[]{1, 0, 0, 0, 0, 0, 0}, vertices, 2);
+            var water = new Mesh(0, new int[7], new byte[stride], 1);
+            var solid = new Mesh(0, new int[]{1, 0, 0, 0, 0, 0, 0}, new byte[stride]);
+            for (int codec : new int[]{MeshCompression.DEFLATE, MeshCompression.LZ4}) {
+                Path file = root.resolve("mixed-" + stride + "-" + codec + ".ntc");
+                RegionFile.update(file, Map.of(0, mixed, 1, water, 2, solid), codec);
+                try (var archive = RegionFile.open(file)) {
+                    equivalent(mixed, RegionFile.read(archive, 0, stride));
+                    equivalent(water, RegionFile.read(archive, 1, stride));
+                    equivalent(solid, RegionFile.read(archive, 2, stride));
+                }
+            }
+            var area = new CacheStorage.Area(0, 0, 0, 64, -4, 19, 5);
+            var sorted = TranslucentOrder.prepare(mixed, stride, SectionPos.asLong(5, 0, 0), area);
+            check(sorted.quads() == 3 && sorted.translucent() == 2
+                    && Arrays.equals(sorted.vertices(), 0, stride, vertices, stride, stride * 2)
+                    && sorted.vertices()[stride * 2] == 42 && sorted != mixed,
+                    "order water and glass without changing the shared mesh or solid geometry");
+            byte[] bad = MeshCompression.serialize(mixed);
+            ByteBuffer.wrap(bad).putInt(4, Integer.MAX_VALUE);
+            try {
+                Mesh.read(new DataInputStream(new ByteArrayInputStream(bad)), stride);
+                throw new AssertionError("invalid translucent count accepted");
+            } catch (IOException expected) {
+                // Reject corrupt dimensions before allocating or uploading geometry.
+            }
+        }
     }
 
     private static void invalidPayload() throws IOException {
@@ -403,6 +443,7 @@ public final class StorageChecks {
 
     private static void equivalent(Mesh expected, Mesh actual) {
         check(actual != null && expected.bounds() == actual.bounds()
+                && expected.translucent() == actual.translucent()
                 && Arrays.equals(expected.counts(), actual.counts())
                 && Arrays.equals(expected.vertices(), actual.vertices()), "mesh contents");
     }
