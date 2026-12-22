@@ -22,7 +22,16 @@ record ViewPriority(double x, double y, double z) {
         return dot > 0 && dot * dot >= squared * 0.30 ? 0 : area.radius() * (double) area.radius() * 1.5;
     }
 
+    // Limit the camera advantage to similar distances, independent of cache radius.
+    private double uploadScore(long distanceSquared, long key, CacheStorage.Area area) {
+        return penalty(key, area) == 0 ? distanceSquared : distanceSquared * 1.25;
+    }
+
+    double score(long key, CacheStorage.Area area) {
+        return uploadScore(area.priority(key), key, area);
+    }
+
     double score(Region region, CacheStorage.Area area) {
-        return area.priority(region) + penalty(region.key(1 << 6 | 4 << 3 | 4), area);
+        return uploadScore(area.priority(region), region.key(1 << 6 | 4 << 3 | 4), area);
     }
 }

@@ -297,6 +297,13 @@ public final class StorageChecks {
         check(pacing.next(config, now + 32_000_000) > reduced, "the budget recovers when frames are stable");
         var area = new CacheStorage.Area(0, 8, 0, 67, -4, 19, 16);
         var view = new ViewPriority(1, 0, 0);
+        long behind = SectionPos.asLong(-6, 8, 0);
+        long ahead = SectionPos.asLong(6, 8, 0);
+        long far = SectionPos.asLong(32, 8, 0);
+        check(view.score(behind, area) < view.score(far, area), "nearby terrain precedes distant visible terrain");
+        check(view.score(ahead, area) < view.score(behind, area), "camera breaks equal-distance ties");
+        check(view.score(Region.of(behind), area) < view.score(Region.of(far), area), "near regions read first");
+        check(area.priority(ahead) < area.priority(far), "normal render distance does not delay nearby slots");
         check(view.penalty(SectionPos.asLong(32, 8, 0), area) == 0
                 && view.penalty(SectionPos.asLong(-32, 8, 0), area) > 0, "the facing direction is prioritized");
     }

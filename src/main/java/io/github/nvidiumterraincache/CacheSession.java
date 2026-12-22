@@ -20,7 +20,7 @@ import java.util.function.LongPredicate;
 public final class CacheSession {
     private static final Logger LOGGER = LoggerFactory.getLogger("Nvidium Terrain Cache");
     private static final int MAX_RADIUS = 128;
-    private static final int FRAME_SECTIONS = 20;
+    private static final int FRAME_SECTIONS = 40;
     private static final long FRAME_NANOS = 1_500_000;
     private static final int PREFETCH_THRESHOLD = 2 * 1024 * 1024;
     private static final int MAX_READS = 2;
@@ -128,7 +128,7 @@ public final class CacheSession {
             if (gpuBytes + size > gpuLimit) {
                 if (start - lastEviction < 40_000_000L) break;
                 lastEviction = start;
-                if (evict(retentionScore(key) + 48)) {
+                if (evict(score(key) + 48)) {
                     // Finish Nvidium's pending buffer work before considering another eviction.
                     if (gpuBytes + size > gpuLimit) break;
                 } else {
@@ -182,11 +182,7 @@ public final class CacheSession {
     }
 
     private double score(long key) {
-        return area.priority(key) + view.penalty(key, area);
-    }
-
-    private double retentionScore(long key) {
-        return CacheIdentity.distanceSquared(key, x, y, z) + view.penalty(key, area);
+        return view.score(key, area);
     }
 
     private boolean evict(double threshold) {
@@ -194,7 +190,7 @@ public final class CacheSession {
         double worst = threshold;
         for (var it = provisional.keySet().iterator(); it.hasNext();) {
             long key = it.nextLong();
-            double score = retentionScore(key);
+            double score = score(key);
             if (score > worst) {
                 candidate = key;
                 worst = score;

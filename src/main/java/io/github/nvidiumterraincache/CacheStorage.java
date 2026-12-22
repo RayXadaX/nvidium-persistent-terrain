@@ -50,17 +50,11 @@ final class CacheStorage {
         }
 
         long priority(long key) {
-            int distance = Math.max(Math.abs(SectionPos.x(key) - x), Math.abs(SectionPos.z(key) - z));
-            long queuePenalty = radius > vanillaRadius && distance < vanillaRadius - 2 ? (long) radius * radius : 0;
-            return queuePenalty + CacheIdentity.distanceSquared(key, x, y, z);
+            return CacheIdentity.distanceSquared(key, x, y, z);
         }
 
         long priority(Region region) {
-            long dx = Math.max(Math.abs((long) region.x() * 8 - x), Math.abs((long) region.x() * 8 + 7 - x));
-            long dz = Math.max(Math.abs((long) region.z() * 8 - z), Math.abs((long) region.z() * 8 + 7 - z));
-            long queuePenalty = radius > vanillaRadius && Math.max(dx, dz) < vanillaRadius - 2
-                    ? (long) radius * radius : 0;
-            return queuePenalty + region.distanceSquared(x, y, z);
+            return region.distanceSquared(x, y, z);
         }
     }
     private record DiskEntry(Path path, long modified, long bytes) {}
