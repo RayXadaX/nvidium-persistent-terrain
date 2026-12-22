@@ -38,6 +38,9 @@ public final class StorageChecks {
             adjacentUploads();
             videoSettings(root);
             protection(root.resolve("bases"));
+            multipleBases(root.resolve("many"));
+            incrementalPlanning();
+            movingWater();
             System.out.println("Terrain cache storage and session checks passed");
         } finally {
             // Clean only paths created by this check.
@@ -387,14 +390,14 @@ public final class StorageChecks {
         String folder = "a".repeat(64);
         Path overworld = Files.createDirectories(root.resolve(folder));
         Path nether = Files.createDirectories(root.resolve("b".repeat(64)));
-        var pin = new BasePins.Pin(folder, -1, 0);
-        BasePins.set(root, dimension, pin);
-        var same = BasePins.load(root).get(dimension);
+        var pin = new BasePins.Pin(folder, -1, 0, "Home", 16, java.util.List.of());
+        BasePins.set(root, dimension, java.util.List.of(pin));
+        var same = BasePins.load(root).get(dimension).getFirst();
         check(pin.equals(same), "negative base coordinates persist");
         long edge = SectionPos.asLong(15, -3, 0);
-        check(pin.contains(edge, 16) && !pin.contains(SectionPos.asLong(15, 2, 1), 16),
+        check(pin.contains(edge) && !pin.contains(SectionPos.asLong(15, 2, 1)),
                 "circular protection across heights");
-        var area = new CacheStorage.Area(20, 0, 0, 64, -4, 19, 5, pin, 16);
+        var area = new CacheStorage.Area(20, 0, 0, 64, -4, 19, 5, java.util.List.of(pin));
         check(area.priority(SectionPos.asLong(15, 0, 0)) < area.priority(SectionPos.asLong(25, 0, 0)),
                 "base wins at equal distances");
         Path keep = Files.write(overworld.resolve(Region.of(edge).filename()), new byte[10]);
@@ -402,7 +405,7 @@ public final class StorageChecks {
         Path other = Files.write(nether.resolve(keep.getFileName()), new byte[30]);
         check(CacheStorage.trimTo(root, 1) == 10 && Files.exists(keep)
                 && !Files.exists(away) && !Files.exists(other), "only the pinned dimension survives pressure");
-        BasePins.set(root, dimension, null);
+        BasePins.set(root, dimension, java.util.List.of());
         check(CacheStorage.trimTo(root, 0) == 0 && !Files.exists(keep), "unpin allows cleanup");
         Path cfg = root.resolve("test.json");
         Files.writeString(cfg, "{\"nether\":false,\"other\":false,\"radius\":77}");
@@ -415,6 +418,69 @@ public final class StorageChecks {
         check(CacheSettings.DEFAULT.effective().radius() == 64, "balanced preset");
     }
 
+    private static void multipleBases(Path root) throws Exception {
+        String dim = "minecraft:overworld";
+        String old = "a".repeat(64);
+        String next = "b".repeat(64);
+        Files.createDirectories(root.resolve(old));
+        Files.writeString(root.resolve("bases.json"), """
+                {"pins":{"minecraft:overworld":{"folder":"%s","blockX":0,"blockZ":0}}}
+                """.formatted(old));
+        var migrated = BasePins.bind(new CacheIdentity(root, root.resolve(next), QUAD_BYTES), dim).getFirst();
+        check(migrated.radius() == CacheSettings.get().baseRadius() && migrated.previous().contains(old),
+                "preserve legacy bases and original compatibility folder");
+        var harbor = new BasePins.Pin(next, 800, 0, "Harbor", 3, java.util.List.of());
+        BasePins.set(root, dim, java.util.List.of(migrated, harbor));
+        var list = BasePins.load(root).get(dim);
+        check(list.size() == 2 && list.getLast().equals(harbor), "per-base names and radii persisted");
+        Path saved = Files.write(root.resolve(old).resolve("0_0_0.ntc"), new byte[5]);
+        Path current = Files.createDirectories(root.resolve(next));
+        Path protectedFile = Files.write(current.resolve("6_0_0.ntc"), new byte[12]);
+        Files.write(current.resolve("9_0_0.ntc"), new byte[10]);
+        check(CacheStorage.baseUsage(root, harbor).get(3, TimeUnit.SECONDS) == 12, "per-base disk usage");
+        check(CacheStorage.trimTo(root, 0) == 17 && Files.exists(saved) && Files.exists(protectedFile),
+                "protect multiple areas across identity changes");
+        BasePins.set(root, dim, java.util.List.of(migrated));
+        check(CacheStorage.trimTo(root, 0) == 5 && Files.exists(saved), "remove one base independently");
+    }
+
+    private static void incrementalPlanning() {
+        var start = new CacheStorage.Area(0, 0, 0, 16, -4, 19, 5);
+        var east = new CacheStorage.Area(3, 0, 0, 16, -4, 19, 5);
+        check(!new Region(0, 0, 0).gainsCoverage(start, east), "interior not reread");
+        check(new Region(2, 0, 0).gainsCoverage(start, east), "partially exposed edge is discovered");
+        check(!new Region(-2, 0, 0).gainsCoverage(start, east), "receding edge is not reread");
+        check(CacheSession.ring(3, 0, 500) < CacheSession.ring(4, 0, 1), "near ring precedes next ring");
+        check(CacheSession.memoryBudget(2048, 2000, 200, 384) == 120, "reserve headroom for live builds");
+        check(CacheSession.memoryBudget(2048, 500, 200, 384) == 384, "recover cache budget");
+        check(CacheStorage.unchanged(mesh(3, 10), mesh(3, 10)) && !CacheStorage.unchanged(mesh(3, 10), mesh(3, 11)),
+                "compare exact vertex content before compression");
+    }
+
+    private static void movingWater() throws Exception {
+        long key = SectionPos.asLong(0, 0, 0);
+        byte[] data = new byte[3 * QUAD_BYTES];
+        var vertices = ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < 4; i++) vertices.putShort(64 + i * 16, (short) (20 * 2048));
+        var mesh = new Mesh(0, new int[]{1,0,0,0,0,0,0}, data, 2);
+        var terrain = new FakeTerrain();
+        terrain.installed.add(key);
+        var order = new MovingTranslucency();
+        order.track(key, mesh, 64);
+        for (int side : new int[]{-32, 32}) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            int sent = 0;
+            while (sent == 0 && System.nanoTime() < deadline) {
+                sent = order.update(terrain, side, 8, 8, System.nanoTime(), 256);
+                Thread.sleep(5);
+            }
+            check(sent == 128, "only translucent prefix uploaded after changing sides");
+        }
+        order.remove(key);
+        check(order.update(terrain, -32, 8, 8, System.nanoTime(), 256) == 0, "live replacement cancels resort");
+        order.close();
+    }
+
     private static final class FakeTerrain implements TerrainAccess {
         private final HashSet<Long> installed = new HashSet<>();
         private CacheSession session;
@@ -424,6 +490,9 @@ public final class StorageChecks {
 
         @Override
         public void ntc$bind(CacheSession session) { this.session = session; }
+
+        @Override
+        public boolean ntc$updateTranslucent(long key, byte[] prefix) { return installed.contains(key); }
 
         @Override
         public boolean ntc$restore(long key, Mesh mesh) { return installed.add(key); }

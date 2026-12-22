@@ -59,7 +59,7 @@ public final class RendererCache {
             if (identity != null) {
                 session = new CacheSession(identity, terrain, level.getMinSectionY(), level.getMaxSectionY());
                 try {
-                    session.pin = BasePins.bind(identity, dimension);
+                    session.pins = BasePins.bind(identity, dimension);
                 } catch (java.io.IOException e) {
                     LOGGER.warn("Cannot read protected terrain settings", e);
                 }
@@ -72,7 +72,7 @@ public final class RendererCache {
         }
     }
 
-    public boolean render(double x, double y, double z, int availableMiB, boolean gpuAvailable) {
+    public boolean render(double x, double y, double z, int availableMiB, int usedMiB) {
         bind();
         if (session == null) return false;
         var sodium = (SodiumWorld) SodiumWorldRenderer.instance();
@@ -83,9 +83,10 @@ public final class RendererCache {
         var forward = client.gameRenderer.mainCamera().forwardVector();
         var view = CacheSettings.get().prioritizeView() ? new ViewPriority(forward.x(), forward.y(), forward.z())
                 : ViewPriority.NONE;
+        session.frameState(usedMiB, x, y, z);
         return session.render(SectionPos.posToSectionCoord(x), SectionPos.posToSectionCoord(y),
                 SectionPos.posToSectionCoord(z), client.options.getEffectiveRenderDistance(),
-                Nvidium.config.region_keep_distance, availableMiB, gpuAvailable, view, key -> {
+                Nvidium.config.region_keep_distance, availableMiB, usedMiB + 128 < availableMiB, view, key -> {
                     var section = sections.ntc$section(SectionPos.x(key), SectionPos.y(key), SectionPos.z(key));
                     return section != null && section.isBuilt();
                 });

@@ -25,12 +25,35 @@ public final class CacheSession {
     private static final int PREFETCH_THRESHOLD = 2 * 1024 * 1024;
     private static final int MAX_READS = 2;
 
-    private record Request(Region region, int cursor) {}
+    // A cursor is only meaningful with the slot order of the original read.
+    private record Request(Region region, int cursor, CacheStorage.Area source) {
+        Request(Region region, int cursor) { this(region, cursor, null); }
+    }
+    private final HashSet<Region> known = new HashSet<>();
+    private double travelX, travelZ;
+    private long lastTravel;
+    private int usedMiB;
+
+    private final MovingTranslucency translucency = new MovingTranslucency();
+    private double eyeX, eyeY, eyeZ;
+    public boolean isProvisional(long key) { return provisional.containsKey(key); }
+    void frameState(int used, double x, double y, double z) {
+        usedMiB = used;
+        eyeX = x;
+        eyeY = y;
+        eyeZ = z;
+    }
+
+    static long memoryBudget(int maxMiB, int usedMiB, long cachedMiB, int capMiB) {
+        long live = Math.max(0, usedMiB - cachedMiB);
+        long free = Math.max(0, maxMiB - live - 128);
+        return Math.min(Math.min(capMiB, maxMiB / 4L), free);
+    }
     private record PendingRead(Request request, CompletableFuture<CacheStorage.Batch> result) {}
 
     final CacheIdentity identity;
     static CacheSession active;
-    BasePins.Pin pin;
+    List<BasePins.Pin> pins = List.of();
     long restoredCount() { return restored; }
     long limitMiB;
     long usedMiB() { return gpuBytes >> 20; }
@@ -61,10 +84,12 @@ public final class CacheSession {
     private long restoredBeyondVanilla;
     private long translucentSections;
     private long distantTranslucentSections;
-    private int readSequence;
+    private final LongOpenHashSet readyKeys = new LongOpenHashSet();
     private ViewPriority view = ViewPriority.NONE;
     private long lastOrder;
     private long lastEviction;
+    private double lastRejected = Double.POSITIVE_INFINITY;
+    private long rejectedUntil;
 
     CacheSession(CacheIdentity identity, TerrainAccess terrain, int minY, int maxY) {
         this.identity = identity;
@@ -76,16 +101,19 @@ public final class CacheSession {
 
     public void realBuild(long key) {
         if (!planned || near(key, radius + 8)) authoritative.add(key);
+        translucency.remove(key);
         gpuBytes -= provisional.remove(key);
         displaced.remove(key);
         pacing.liveBuild();
     }
 
     public void record(long key, Mesh mesh) {
+        if (mesh != null) known.add(Region.of(key));
         CacheStorage.record(identity, key, mesh);
     }
 
     public void removed(long key) {
+        translucency.remove(key);
         int bytes = provisional.remove(key);
         if (bytes > 0) {
             gpuBytes -= bytes;
@@ -100,23 +128,40 @@ public final class CacheSession {
         int frameBytes = pacing.next(settings, start);
         int normalRadius = Math.clamp(renderDistance, 2, MAX_RADIUS);
         int requestedRadius = Math.min(settings.radius(), restoreRadius(normalRadius, nvidiumKeepDistance));
-        if (!planned || area.pin() != pin || area.baseRadius() != settings.baseRadius()
+        if (!planned || area.pins() != pins
                 || requestedRadius != radius || Math.abs(cameraX - x) >= 3
                 || normalRadius != area.vanillaRadius() || Math.abs(cameraZ - z) >= 3
                 || Math.abs(cameraY - y) >= 8) {
+            double distance = Math.hypot(cameraX - x, cameraZ - z);
+            if (planned && distance >= 3 && distance < 24) {
+                travelX = (cameraX - x) / distance;
+                travelZ = (cameraZ - z) / distance;
+                lastTravel = start;
+            } else if (distance >= 24) travelX = travelZ = 0;
             view = direction;
             plan(cameraX, cameraY, cameraZ, requestedRadius, normalRadius);
         } else if (start - lastOrder >= 180_000_000L && direction.turnedFrom(view)) {
             view = direction;
             lastOrder = start;
+            rejectedUntil = 0;
             revisitDisplaced();
             orderRequests();
             orderReady();
         }
 
+        if ((travelX != 0 || travelZ != 0) && start - lastTravel > 2_000_000_000L) {
+            travelX = travelZ = 0;
+            orderRequests();
+        }
         if (catalog != null && catalog.isDone()) finishCatalog();
-        while (!reading.isEmpty() && reading.peek().result.isDone()) finishRead(reading.remove());
-        long gpuLimit = Math.min(settings.vramMiB(), Math.max(0L, availableMiB) / 4) * 1024 * 1024;
+        for (var it = reading.iterator(); it.hasNext();) {
+            var pending = it.next();
+            if (pending.result.isDone()) {
+                it.remove();
+                finishRead(pending);
+            }
+        }
+        long gpuLimit = memoryBudget(availableMiB, usedMiB, gpuBytes >> 20, settings.vramMiB()) * 1024 * 1024;
         limitMiB = gpuLimit >> 20;
         if (!gpuAvailable || gpuBytes > gpuLimit) {
             if (start - lastEviction >= 40_000_000L && evict(Double.NEGATIVE_INFINITY)) lastEviction = start;
@@ -124,25 +169,33 @@ public final class CacheSession {
         }
 
         int count = 0;
-        int bytes = 0;
+        int bytes = translucency.update(terrain, eyeX, eyeY, eyeZ, start, frameBytes);
         while (!ready.isEmpty() && count < FRAME_SECTIONS && bytes < frameBytes
                 && System.nanoTime() - start < FRAME_NANOS) {
             long key = ready.peek().key();
             var mesh = ready.peek().mesh();
             int size = mesh.vertices().length;
-            if (count > 0 && bytes + size > frameBytes) break;
+            if (bytes > 0 && bytes + size > frameBytes) break;
             if (size > gpuLimit || !near(key, radius) || authoritative.contains(key)
                     || attempted.contains(key) || alreadyBuilt.test(key)) {
                 removeReady();
                 continue;
             }
             if (gpuBytes + size > gpuLimit) {
-                if (start - lastEviction < 40_000_000L) break;
-                lastEviction = start;
-                if (evict(score(key) + 48)) {
+                double threshold = score(key) + 48;
+                // A failed scan also rules out less valuable candidates. Do not stall
+                // all subsequent rings for 40 ms on every rejected section.
+                boolean ruledOut = start < rejectedUntil && threshold >= lastRejected;
+                if (!ruledOut && start - lastEviction < 8_000_000L) break;
+                if (!ruledOut && evict(threshold)) {
+                    lastEviction = start;
                     // Finish Nvidium's pending buffer work before considering another eviction.
                     if (gpuBytes + size > gpuLimit) break;
                 } else {
+                    if (!ruledOut) {
+                        lastRejected = threshold;
+                        rejectedUntil = start + 40_000_000L;
+                    }
                     displaced.add(key);
                     attempted.add(key);
                     removeReady();
@@ -158,6 +211,7 @@ public final class CacheSession {
                 count++;
                 restored++;
                 if (mesh.translucent() != 0) {
+                    translucency.track(key, mesh, identity.quadBytes());
                     translucentSections++;
                     if (!near(key, normalRadius)) distantTranslucentSections++;
                 }
@@ -170,30 +224,17 @@ public final class CacheSession {
             }
         }
         while (reading.size() < MAX_READS && readyBytes < PREFETCH_THRESHOLD && !requests.isEmpty()) {
-            Request request = nextRequest();
-            reading.add(new PendingRead(request, CacheStorage.read(identity, request.region, area, request.cursor)));
+            Request request = requests.remove();
+            if (request.source == null) request = new Request(request.region, 0, area);
+            reading.add(new PendingRead(request, CacheStorage.read(identity, request.region, request.source, request.cursor)));
         }
-        return count > 0;
+        return bytes > 0;
     }
 
     private void removeReady() {
-        readyBytes -= ready.remove().mesh().vertices().length;
-    }
-
-    private Request nextRequest() {
-        if ((++readSequence & 3) != 0 || view.equals(ViewPriority.NONE)) return requests.remove();
-        // Preserve some background bandwidth for nearby terrain outside the current view.
-        Request nearest = requests.peek();
-        long closest = nearest.region.distanceSquared(x, y, z);
-        for (Request request : requests) {
-            long priority = request.region.distanceSquared(x, y, z);
-            if (priority < closest) {
-                nearest = request;
-                closest = priority;
-            }
-        }
-        requests.remove(nearest);
-        return nearest;
+        var item = ready.remove();
+        readyKeys.remove(item.key());
+        readyBytes -= item.mesh().vertices().length;
     }
 
     private double score(long key) {
@@ -220,7 +261,7 @@ public final class CacheSession {
         var regions = new HashSet<Region>();
         for (var it = displaced.iterator(); it.hasNext();) {
             long key = it.nextLong();
-            if (view.penalty(key, area) == 0) {
+            if (near(key, radius) && view.penalty(key, area) == 0) {
                 regions.add(Region.of(key));
                 attempted.remove(key);
                 it.remove();
@@ -232,16 +273,32 @@ public final class CacheSession {
         }
     }
 
+    // Four-chunk horizontal rings. Vertical distance, visibility, pins and movement
+    // choose between candidates in a ring rather than skipping nearby surface terrain.
+    static double ring(int dx, int dz, double weight) {
+        return Math.floor(Math.hypot(dx, dz) / 4) + weight / (weight + 64);
+    }
+
+    private double readScore(Request request) {
+        Region r = request.region;
+        int dx = Math.clamp(x, r.x() * 8, r.x() * 8 + 7) - x;
+        int dz = Math.clamp(z, r.z() * 8, r.z() * 8 + 7) - z;
+        double cost = view.score(r, area);
+        if (travelX * dx + travelZ * dz > Math.hypot(dx, dz) * .6) cost *= .6;
+        return ring(dx, dz, cost);
+    }
+
     private void orderRequests() {
         var ordered = new ArrayList<>(requests);
-        ordered.sort(Comparator.comparingDouble(request -> view.score(request.region, area)));
+        ordered.sort(Comparator.comparingDouble(this::readScore));
         requests.clear();
         requests.addAll(ordered);
     }
 
     private void orderReady() {
         var ordered = new ArrayList<>(ready);
-        ordered.sort(Comparator.comparingDouble(item -> score(item.key())));
+        ordered.sort(Comparator.comparingDouble(item -> ring(SectionPos.x(item.key()) - x,
+                SectionPos.z(item.key()) - z, score(item.key()))));
         ready.clear();
         ready.addAll(ordered);
     }
@@ -254,8 +311,8 @@ public final class CacheSession {
     private void finishCatalog() {
         try {
             var regions = catalog.join();
-            for (Region region : regions) requests.add(new Request(region, 0));
-            orderRequests();
+            known.addAll(regions);
+            expand(null);
             LOGGER.debug("Found {} cached regions within {} chunks", regions.size(), radius);
         } catch (CompletionException exception) {
             LOGGER.debug("Could not index cached terrain", exception);
@@ -268,14 +325,19 @@ public final class CacheSession {
         try {
             var batch = pending.result.join();
             for (var item : batch.items()) {
+                if (!near(item.key(), radius) || authoritative.contains(item.key()) || attempted.contains(item.key())) continue;
+                if (!readyKeys.add(item.key())) continue;
                 ready.add(item);
                 readyBytes += item.mesh().vertices().length;
             }
             orderReady();
-            if (batch.cursor() >= 0) {
+            if (batch.cursor() >= 0 && pending.request.region.intersects(area)) {
                 Region region = pending.request.region;
                 boolean alreadyQueued = requests.stream().anyMatch(request -> request.region.equals(region));
-                if (!alreadyQueued) requests.addFirst(new Request(region, batch.cursor()));
+                if (!alreadyQueued) {
+                    requests.add(new Request(region, batch.cursor(), pending.request.source));
+                    orderRequests();
+                }
             }
         } catch (CompletionException exception) {
             LOGGER.debug("Terrain prefetch failed", exception);
@@ -286,17 +348,32 @@ public final class CacheSession {
         for (PendingRead pending : reading) pending.result.cancel(false);
         reading.clear();
         ready.clear();
+        readyKeys.clear();
         readyBytes = 0;
     }
 
     private void plan(int cameraX, int cameraY, int cameraZ, int newRadius, int normalRadius) {
+        rejectedUntil = 0;
+        CacheStorage.Area previous = area;
         planned = true;
         x = cameraX;
         y = cameraY;
         z = cameraZ;
         radius = newRadius;
-        requests.clear();
-        cancelReads();
+        area = new CacheStorage.Area(x, y, z, radius, minY, maxY, normalRadius, pins);
+        requests.removeIf(req -> !req.region.intersects(area));
+        reading.removeIf(p -> {
+            if (p.request.region.intersects(area)) return false;
+            p.result.cancel(false);
+            return true;
+        });
+        ready.removeIf(item -> {
+            if (near(item.key(), radius)) return false;
+            readyKeys.remove(item.key());
+            readyBytes -= item.mesh().vertices().length;
+            return true;
+        });
+        orderReady();
         authoritative.removeIf((long key) -> !near(key, radius + 8));
         attempted.removeIf((long key) -> !near(key, radius + 3));
         for (long key : provisional.keySet().toLongArray()) {
@@ -307,17 +384,20 @@ public final class CacheSession {
         }
         displaced.removeIf((long key) -> !near(key, radius + 3));
 
-        if (catalog != null) catalog.cancel(false);
-        area = new CacheStorage.Area(x, y, z, radius, minY, maxY, normalRadius, pin, CacheSettings.get().baseRadius());
-        var displacedEntries = displaced.iterator();
-        while (displacedEntries.hasNext()) {
-            long key = displacedEntries.nextLong();
-            if (near(key, radius) && view.penalty(key, area) == 0) {
-                attempted.remove(key);
-                displacedEntries.remove();
+        revisitDisplaced();
+        if (previous == null) catalog = CacheStorage.regions(identity);
+        else if (catalog == null) expand(previous);
+    }
+
+    private void expand(CacheStorage.Area previous) {
+        var queued = new HashSet<Region>();
+        for (var request : requests) if (request.cursor == 0) queued.add(request.region);
+        for (Region region : known) {
+            if (region.gainsCoverage(previous, area) && queued.add(region)) {
+                requests.add(new Request(region, 0));
             }
         }
-        catalog = CacheStorage.regions(identity, area);
+        orderRequests();
     }
 
     private boolean near(long key, int horizontal) {
@@ -327,6 +407,7 @@ public final class CacheSession {
 
     void close(boolean removeProvisional) {
         if (active == this) active = null;
+        translucency.close();
         cancelReads();
         if (catalog != null) catalog.cancel(false);
         requests.clear();

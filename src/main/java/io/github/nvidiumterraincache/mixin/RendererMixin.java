@@ -45,8 +45,8 @@ public abstract class RendererMixin {
                                   ChunkRenderMatrices matrices, double x, double y, double z,
                                   CallbackInfo callback) {
         // Leave headroom for Sodium's normal uploads and Nvidium's own eviction threshold.
-        boolean room = sectionManager.terrainAreana.getUsedMB() + 128 < getMaxGeometryMemory();
-        if (ntc$cache.render(x, y, z, getMaxGeometryMemory(), room)) {
+        int usedMiB = sectionManager.terrainAreana.getUsedMB();
+        if (ntc$cache.render(x, y, z, getMaxGeometryMemory(), usedMiB)) {
             // Nvidium can skip its normal commit when the view contains no visible regions.
             long start = System.nanoTime();
             sectionManager.commitChanges();

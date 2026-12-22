@@ -44,6 +44,15 @@ record Region(int x, int y, int z) {
                 && (long) y * 4 <= area.maxY() && (long) y * 4 + 3 >= area.minY();
     }
 
+    boolean gainsCoverage(CacheStorage.Area old, CacheStorage.Area next) {
+        if (!intersects(next)) return false;
+        if (old == null) return true;
+        return Math.max(x * 8, next.x() - next.radius()) < old.x() - old.radius()
+                || Math.min(x * 8 + 7, next.x() + next.radius()) > old.x() + old.radius()
+                || Math.max(z * 8, next.z() - next.radius()) < old.z() - old.radius()
+                || Math.min(z * 8 + 7, next.z() + next.radius()) > old.z() + old.radius();
+    }
+
     long distanceSquared(int cameraX, int cameraY, int cameraZ) {
         long nearest = SectionPos.asLong(Math.clamp(cameraX, x * 8, x * 8 + 7),
                 Math.clamp(cameraY, y * 4, y * 4 + 3), Math.clamp(cameraZ, z * 8, z * 8 + 7));

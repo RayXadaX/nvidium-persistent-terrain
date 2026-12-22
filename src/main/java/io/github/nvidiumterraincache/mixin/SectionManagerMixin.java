@@ -156,6 +156,16 @@ public abstract class SectionManagerMixin implements TerrainAccess {
     }
 
     @Override
+    public boolean ntc$updateTranslucent(long key, byte[] prefix) {
+        if (ntc$session == null || !ntc$session.isProvisional(key) || !section2terrain.containsKey(key)
+                || !ntc$ordinaryRegion(key)) return false;
+        long offset = Integer.toUnsignedLong(section2terrain.get(key)) * ntc$quadBytes();
+        long upload = uploadStream.upload(terrainAreana.buffer, offset, prefix.length);
+        MemoryUtil.memByteBuffer(upload, prefix.length).put(prefix);
+        return true;
+    }
+
+    @Override
     @Invoker("deleteSection")
     public abstract void ntc$remove(long key);
 

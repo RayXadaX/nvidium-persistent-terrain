@@ -28,8 +28,12 @@ final class CacheStorage {
     private static final int READ_LIMIT = 4 * MIB;
 
     private record Key(CacheIdentity identity, long section) {}
-    private record Update(Mesh mesh, int retries) {
-        Update(Mesh mesh) { this(mesh, 0); }
+    private static long diskGeneration;
+    private static final class Update {
+        final Mesh mesh;
+        int retries;
+        long published = -1;
+        Update(Mesh mesh) { this.mesh = mesh; }
         int bytes() { return 96 + (mesh == null ? 0 : mesh.vertices().length); }
     }
 
@@ -37,9 +41,9 @@ final class CacheStorage {
     record Batch(List<Item> items, int cursor) {}
     record Counters(long ramHits, long diskHits, long writtenBytes, long regionWrites, long droppedWrites) {}
     record Area(int x, int y, int z, int radius, int minY, int maxY, int vanillaRadius,
-                BasePins.Pin pin, int baseRadius) {
+                List<BasePins.Pin> pins) {
         Area(int x, int y, int z, int radius, int minY, int maxY, int vanillaRadius) {
-            this(x, y, z, radius, minY, maxY, vanillaRadius, null, 0);
+            this(x, y, z, radius, minY, maxY, vanillaRadius, List.of());
         }
 
         List<Integer> slots(Region region) {
@@ -56,12 +60,14 @@ final class CacheStorage {
 
         long priority(long key) {
             long d = CacheIdentity.distanceSquared(key, x, y, z);
-            return pin != null && pin.contains(key, baseRadius) ? d / 4 : d;
+            for (var pin : pins) if (pin.contains(key)) return d / 4;
+            return d;
         }
 
         long priority(Region region) {
             long d = region.distanceSquared(x, y, z);
-            return pin != null && pin.intersects(region, baseRadius) ? d / 4 : d;
+            for (var pin : pins) if (pin.intersects(region)) return d / 4;
+            return d;
         }
     }
     private record DiskEntry(Path path, long modified, long bytes) {}
@@ -102,8 +108,20 @@ final class CacheStorage {
         }, "nvidium-terrain-cache-shutdown"));
     }
 
+    static boolean unchanged(Mesh a, Mesh b) {
+        return a == b || (a != null && b != null && a.bounds() == b.bounds()
+                && a.translucent() == b.translucent() && java.util.Arrays.equals(a.counts(), b.counts())
+                && java.util.Arrays.equals(a.vertices(), b.vertices()));
+    }
+
     static synchronized void record(CacheIdentity identity, long section, Mesh mesh) {
         Key key = new Key(identity, section);
+        Update known = PENDING.get(key);
+        boolean pending = known != null;
+        if (!pending) known = PORTAL.get(key);
+        if (known == null) known = WARM.get(key);
+        if (known != null && (pending || known.published == diskGeneration)
+                && unchanged(known.mesh, mesh)) return;
         Update update = new Update(mesh);
         REGION_REVISIONS[revisionSlot(identity, Region.of(section))]++;
         remember(key, update);
@@ -167,6 +185,7 @@ final class CacheStorage {
             }
         }
         boolean committed = false;
+        long generation = diskGeneration;
         try {
             var sections = new HashMap<Integer, Mesh>();
             changes.forEach((key, update) -> sections.put(region.slot(key.section), update.mesh));
@@ -188,10 +207,12 @@ final class CacheStorage {
             synchronized (CacheStorage.class) {
                 if (published) REGION_REVISIONS[revisionSlot(first.identity, region)]++;
                 changes.forEach((key, update) -> {
+                    if (published) update.published = generation;
                     if (PENDING.get(key) == update) {
                         PENDING.remove(key);
                         if (!published && update.retries < 2) {
-                            PENDING.put(key, new Update(update.mesh, update.retries + 1));
+                            update.retries++;
+                            PENDING.put(key, update);
                         } else {
                             pendingBytes -= update.bytes();
                             if (!published) DROPPED.increment();
@@ -207,13 +228,13 @@ final class CacheStorage {
         return CompletableFuture.supplyAsync(() -> readBatch(identity, region, area, cursor), READERS);
     }
 
-    static CompletableFuture<List<Region>> regions(CacheIdentity identity, Area area) {
+    static CompletableFuture<List<Region>> regions(CacheIdentity identity) {
         return CompletableFuture.supplyAsync(() -> {
             var regions = new HashSet<Region>();
             try (var files = Files.newDirectoryStream(identity.directory(), "*.ntc")) {
                 for (Path file : files) {
                     Region region = Region.fromFilename(file.getFileName().toString());
-                    if (region != null && region.intersects(area)) regions.add(region);
+                    if (region != null) regions.add(region);
                 }
             } catch (java.nio.file.NoSuchFileException ignored) {
                 // Recent regions can still be available in memory on the first visit.
@@ -221,20 +242,20 @@ final class CacheStorage {
                 LOGGER.debug("Could not list terrain regions for {}", identity.directory(), exception);
             }
             synchronized (CacheStorage.class) {
-                addWarmRegions(identity, area, regions, WARM);
-                addWarmRegions(identity, area, regions, PORTAL);
-                addWarmRegions(identity, area, regions, PENDING);
+                addWarmRegions(identity, regions, WARM);
+                addWarmRegions(identity, regions, PORTAL);
+                addWarmRegions(identity, regions, PENDING);
             }
-            return regions.stream().sorted(Comparator.comparingLong(area::priority)).toList();
+            return List.copyOf(regions);
         }, READERS);
     }
 
-    private static void addWarmRegions(CacheIdentity identity, Area area, HashSet<Region> regions,
+    private static void addWarmRegions(CacheIdentity identity, HashSet<Region> regions,
                                        Map<Key, Update> updates) {
         updates.forEach((key, update) -> {
             if (update.mesh != null && key.identity.equals(identity)) {
                 Region region = Region.of(key.section);
-                if (region.intersects(area)) regions.add(region);
+                regions.add(region);
             }
         });
     }
@@ -294,7 +315,11 @@ final class CacheStorage {
             if (update == null) update = PORTAL.get(key);
             if (update == null) update = WARM.get(key);
             if (update != null) return update.mesh;
-            if (mesh != null && snapshot == REGION_REVISIONS[revisionSlot]) remember(key, new Update(mesh));
+            if (mesh != null && snapshot == REGION_REVISIONS[revisionSlot]) {
+                var loaded = new Update(mesh);
+                loaded.published = diskGeneration;
+                remember(key, loaded);
+            }
         }
         return mesh;
     }
@@ -326,7 +351,7 @@ final class CacheStorage {
         while (portalBytes > portalLimit || PORTAL.size() > WARM_ENTRIES / 2) {
             portalBytes -= PORTAL.pollFirstEntry().getValue().bytes();
         }
-        long warmLimit = limit - portalLimit - Math.max(pendingLimit(), pendingBytes);
+        long warmLimit = limit - portalLimit - Math.max(pendingLimit(), pendingBytes) - MovingTranslucency.reserve();
         while (!WARM.isEmpty() && (warmBytes > warmLimit || WARM.size() > WARM_ENTRIES)) {
             warmBytes -= WARM.pollFirstEntry().getValue().bytes();
         }
@@ -400,6 +425,18 @@ final class CacheStorage {
         });
     }
 
+    static CompletableFuture<Long> baseUsage(Path root, BasePins.Pin pin) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (var files = Files.find(root, 2, (p, attrs) -> attrs.isRegularFile() && pin.protects(p))) {
+                long bytes = 0;
+                for (Path path : files.toList()) bytes += Files.size(path);
+                return bytes;
+            } catch (IOException e) {
+                throw new java.util.concurrent.CompletionException(e);
+            }
+        }, WRITER);
+    }
+
     static CompletableFuture<Long> diskUsage(Path root, boolean clearUnprotected) {
         return CompletableFuture.supplyAsync(() -> {
             try {
@@ -441,11 +478,18 @@ final class CacheStorage {
         files.sort(Comparator.comparingLong(DiskEntry::modified));
         synchronized (BasePins.class) {
             var pins = BasePins.load(root);
-            int radius = CacheSettings.get().baseRadius();
+            boolean invalidated = false;
             for (DiskEntry file : files) {
                 if (bytes <= limit) break;
-                if (BasePins.protectedFile(file.path, pins, radius)) continue;
+                if (BasePins.protectedFile(file.path, pins)) continue;
                 RegionFile.delete(file.path);
+                if (!invalidated) {
+                    synchronized (CacheStorage.class) {
+                        diskGeneration++;
+                        for (int i = 0; i < REGION_REVISIONS.length; i++) REGION_REVISIONS[i]++;
+                    }
+                    invalidated = true;
+                }
                 bytes -= file.bytes;
             }
         }

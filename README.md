@@ -30,14 +30,16 @@ Install the official Sodium and Nvidium JARs alongside this client addon. Select
 2. Save and quit, then rejoin. Nearby terrain and sections in your view are prioritized while the world loads.
 3. To restore previously explored terrain beyond Minecraft's render distance, raise **Region Keep Distance** in Nvidium's video settings. The addon uses that range subject to its own distance and memory limits.
 
-Beta 1.0 supports **local worlds**. It caches opaque, cutout and translucent geometry, including water and stained glass. Existing regions remain readable. Revisit old areas within normal render distance once to capture missing transparency. Cached translucent quads are sorted back to front per section at read time using the camera section center. Overlapping surfaces can differ from live Sodium sorting as you move. Cached terrain can briefly reflect an earlier visit until the live mesh replaces it.
+Beta 1.0 supports **local worlds**. It caches opaque, cutout and translucent geometry, including water and stained glass. Existing regions remain readable. Revisit old areas within normal render distance once to capture missing transparency. Translucent quads are sorted per section when read. A worker reorders nearby translucent surfaces as you move, with a bounded working set (up to 2,048 sections and 8 MiB of tracked geometry). Only the changed translucent vertex ranges are uploaded. Overlapping surfaces can differ from live Sodium sorting as you move. Cached terrain can briefly reflect an earlier visit until the live mesh replaces it.
 
 ## Features
 
 - Captures meshes already in CPU memory while you explore. The cache avoids GPU readback at world exit.
 - Prefetches spatial regions on two read workers and writes on a separate worker. New data is appended for changed sections, and obsolete data is compacted in the background.
 - Uses checksummed section payloads and alternating index snapshots so an interrupted write can fall back to the previous committed index.
-- Restores across the full height of the dimension. View-aware priority and adaptive GPU uploads spread the work over multiple frames.
+- Restores across the full height of the dimension. Four-chunk rings prioritize nearby terrain among available sections. Within each ring, the camera, protected bases and travel direction influence the order. Missing data and asynchronous disk reads can still leave gaps.
+- Moving keeps overlapping requests, pending reads and prepared sections. New requests cover newly exposed edges. A session indexes its cache directory once and tracks new regions as you explore.
+- Identical pending or confirmed memory-resident meshes skip compression and disk writes. The cache reduces its GPU budget under live terrain pressure, keeping 128 MiB of headroom within Nvidium's geometry budget.
 - Groups contiguous GPU copies and reserves part of its RAM budget for terrain near recent dimension exits.
 
 ## Video settings
@@ -48,7 +50,9 @@ Enable persistence independently for the Overworld, Nether, End and other dimens
 
 ### Protecting a base
 
-Stand at your base in a local world with persistence active. Open **Manage base and storage**, then **Set base center here**. A world can have one center per dimension. Moving it or removing protection takes effect immediately. The shared radius defaults to 16 chunks and applies at all heights. Centers are saved in `<world>/nvidium-terrain-cache/bases.json`.
+In a local world, choose **Bases and storage → Add base here**. Enter a name and a radius (1–128 chunks), then set the center. Each dimension has its own paged list. Select an entry to edit its name and radius, move it to your position or remove protection. Changes apply immediately. Existing single bases inherit the previous radius on migration. The radius slider now sets the default for new bases.
+
+Each entry shows disk space for whole intersecting regions, including overlapping regions and protected files from previous cache identities. Base sizes can overlap. The world total counts each file once. Settings are stored in `<world>/nvidium-terrain-cache/bases.json`. Compatible configurations keep the same mesh identity. If the identity changes, previous protected regions remain on disk but are only rendered under their matching identity.
 
 The cache prioritizes saved sections inside the circle when in range. It does not force chunks to load or keep distant meshes on the GPU. Live terrain still updates the saved meshes. Disk cleanup keeps whole regions overlapping each base, even if those files alone exceed the budget. The confirmation button clears unprotected disk files across the current world. Active terrain may be saved again.
 

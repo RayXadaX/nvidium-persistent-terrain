@@ -9,11 +9,15 @@ import java.util.Arrays;
 /** Sort on the read worker, leaving shared RAM/disk data and solid ranges intact. */
 final class TranslucentOrder {
     static Mesh prepare(Mesh mesh, int stride, long section, CacheStorage.Area area) {
+        return sort(mesh, stride, section, area.x() * 16 + 8, area.y() * 16 + 8, area.z() * 16 + 8);
+    }
+
+    static Mesh sort(Mesh mesh, int stride, long section, double cameraX, double cameraY, double cameraZ) {
         int count = mesh.translucent();
         if (count < 2 || (stride != 64 && stride != 80)) return mesh;
-        float x = (SectionPos.x(section) - area.x()) * 16f - 8;
-        float y = (SectionPos.y(section) - area.y()) * 16f - 8;
-        float z = (SectionPos.z(section) - area.z()) * 16f - 8;
+        float x = (float) (SectionPos.x(section) * 16 - cameraX);
+        float y = (float) (SectionPos.y(section) * 16 - cameraY);
+        float z = (float) (SectionPos.z(section) * 16 - cameraZ);
         var buffer = ByteBuffer.wrap(mesh.vertices()).order(ByteOrder.LITTLE_ENDIAN);
         long[] order = new long[count];
         for (int i = 0; i < count; i++) {
