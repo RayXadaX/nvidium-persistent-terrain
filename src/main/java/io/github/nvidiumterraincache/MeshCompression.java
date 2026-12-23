@@ -16,15 +16,16 @@ final class MeshCompression {
     static final int DEFLATE = 1;
     static final int LZ4 = 2;
     static final int HEADER_BYTES = 22;
-    static final int MAX_RAW_BYTES = Mesh.MAX_BYTES + HEADER_BYTES;
+    static final int MAX_RAW_BYTES = Mesh.MAX_BYTES + HEADER_BYTES + Integer.BYTES;
     static final int MAX_PACKED_BYTES = MAX_RAW_BYTES + 16_384;
     private static final LZ4Factory LZ4_FACTORY = LZ4Factory.fastestJavaInstance();
 
     private MeshCompression() {}
 
     static byte[] serialize(Mesh mesh) {
-        var bytes = ByteBuffer.allocate(mesh.vertices().length + HEADER_BYTES);
-        bytes.putInt(mesh.bounds());
+        var bytes = ByteBuffer.allocate(mesh.serializedSize());
+        bytes.putInt(mesh.encodedBounds());
+        if (mesh.translucent() != 0) bytes.putInt(mesh.translucent());
         for (int count : mesh.counts()) bytes.putShort((short) count);
         bytes.putInt(mesh.vertices().length).put(mesh.vertices());
         return bytes.array();
@@ -67,7 +68,7 @@ final class MeshCompression {
                 : new ByteArrayInputStream(decode(packed, rawLength, codec));
         try (var input = new DataInputStream(data)) {
             Mesh result = Mesh.read(input, quadBytes);
-            if (rawLength != 0 && rawLength != result.vertices().length + HEADER_BYTES) {
+            if (rawLength != 0 && rawLength != result.serializedSize()) {
                 throw new IOException("Invalid terrain payload size");
             }
             return result;

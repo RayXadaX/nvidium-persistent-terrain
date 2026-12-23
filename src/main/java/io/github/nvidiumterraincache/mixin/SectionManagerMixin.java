@@ -64,21 +64,17 @@ public abstract class SectionManagerMixin implements TerrainAccess {
             return;
         }
 
-        // Nvidium beta8 packs translucent quads first. Leave the remaining seven pass counts intact.
+        // Keep the entire vertex stream, including sections made exclusively of water.
         int translucent = output.offsets()[7];
         if (translucent < 0 || translucent > output.quads()) return;
-        int quads = output.quads() - translucent;
-        if (quads == 0) {
-            ntc$session.record(key, null);
-            return;
-        }
+        int quads = output.quads();
         long length = (long) quads * ntc$quadBytes();
         if (length > Mesh.MAX_BYTES) {
             ntc$session.record(key, null);
             return;
         }
         int[] counts = new int[7];
-        int sum = 0;
+        int sum = translucent;
         for (int i = 0; i < counts.length; i++) {
             counts[i] = output.offsets()[i] & 0xffff;
             sum += counts[i];
@@ -92,8 +88,8 @@ public abstract class SectionManagerMixin implements TerrainAccess {
         int bounds = (size.x << 4 | min.x) | ((size.y << 4 | min.y) << 8)
                 | ((size.z << 4 | min.z) << 16);
         byte[] geometry = new byte[(int) length];
-        output.geometry().getDirectBuffer().get(translucent * ntc$quadBytes(), geometry);
-        ntc$session.record(key, new Mesh(bounds, counts, geometry));
+        output.geometry().getDirectBuffer().get(0, geometry);
+        ntc$session.record(key, new Mesh(bounds, counts, geometry, translucent));
     }
 
     @Unique
@@ -131,7 +127,7 @@ public abstract class SectionManagerMixin implements TerrainAccess {
             long upload = terrainAreana.upload(uploadStream, address);
             MemoryUtil.memByteBuffer(upload, mesh.vertices().length).put(mesh.vertices());
 
-            // Section metadata layout used by beta8's section shaders.
+            // Section metadata layout used by Nvidium 0.4.5.
             long metadata = regionManager.setSectionData(id);
             MemoryUtil.memPutInt(metadata, (x << 8) | (mesh.bounds() & 0xff));
             MemoryUtil.memPutInt(metadata + 4, ((y & 0x1ff) << 8) | ((mesh.bounds() >>> 8) & 0xff)
@@ -141,8 +137,9 @@ public abstract class SectionManagerMixin implements TerrainAccess {
             for (int i = 0; i < 7; i++) {
                 MemoryUtil.memPutShort(metadata + 16 + i * 2L, (short) mesh.counts()[i]);
             }
-            MemoryUtil.memPutShort(metadata + 30, (short) 0);
-            MemoryUtil.memPutInt(metadata + 32, 0);
+            MemoryUtil.memPutShort(metadata + 30, (short) mesh.translucent());
+            MemoryUtil.memPutInt(metadata + 32, mesh.translucent());
+            // -1 selects Nvidium's sequential fallback. Live Sodium indices belong to a different build.
             MemoryUtil.memPutInt(metadata + 36, -1);
             MemoryUtil.memPutInt(metadata + 40, -1);
             MemoryUtil.memPutInt(metadata + 44, -1);
@@ -156,6 +153,16 @@ public abstract class SectionManagerMixin implements TerrainAccess {
                 terrainAreana.free(address);
             }
         }
+    }
+
+    @Override
+    public boolean ntc$updateTranslucent(long key, byte[] prefix) {
+        if (ntc$session == null || !ntc$session.isProvisional(key) || !section2terrain.containsKey(key)
+                || !ntc$ordinaryRegion(key)) return false;
+        long offset = Integer.toUnsignedLong(section2terrain.get(key)) * ntc$quadBytes();
+        long upload = uploadStream.upload(terrainAreana.buffer, offset, prefix.length);
+        MemoryUtil.memByteBuffer(upload, prefix.length).put(prefix);
+        return true;
     }
 
     @Override

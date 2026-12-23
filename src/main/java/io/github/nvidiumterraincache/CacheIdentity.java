@@ -4,7 +4,7 @@ import io.github.nvidiumterraincache.mixin.BlockAtlasAccessor;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.data.AtlasIds;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.storage.LevelResource;
 
@@ -17,7 +17,7 @@ import java.util.HexFormat;
 
 record CacheIdentity(Path root, Path directory, int quadBytes) {
     static BlockAtlasAccessor blockAtlas(Minecraft client) {
-        return (BlockAtlasAccessor) client.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
+        return (BlockAtlasAccessor) client.getAtlasManager().getAtlasOrThrow(AtlasIds.BLOCKS);
     }
 
     static CacheIdentity create(Minecraft client, ClientLevel level, int quadBytes, BlockAtlasAccessor atlas) {

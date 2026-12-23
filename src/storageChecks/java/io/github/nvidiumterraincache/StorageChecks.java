@@ -30,12 +30,17 @@ public final class StorageChecks {
             interruptedCommit(root);
             compactWhileReading(root);
             invalidPayload();
+            translucentRoundTrip(root);
             partitionsAndPaging(root);
             warmOverlay(root);
             provisionalLifetime(root);
             uploadPressure();
             adjacentUploads();
             videoSettings(root);
+            protection(root.resolve("bases"));
+            multipleBases(root.resolve("many"));
+            incrementalPlanning();
+            movingWater();
             System.out.println("Terrain cache storage and session checks passed");
         } finally {
             // Clean only paths created by this check.
@@ -198,6 +203,45 @@ public final class StorageChecks {
         });
     }
 
+    private static void translucentRoundTrip(Path root) throws Exception {
+        for (int stride : new int[]{64, 80}) {
+            byte[] vertices = new byte[3 * stride];
+            var buffer = ByteBuffer.wrap(vertices).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            for (int v = 0; v < 4; v++) {
+                int offset = stride + v * stride / 4;
+                if (stride == 64) buffer.putShort(offset, (short) (20 * 2048));
+                else buffer.putInt(offset, 640);
+            }
+            vertices[2 * stride] = 42;
+            var mixed = new Mesh(1, new int[]{1, 0, 0, 0, 0, 0, 0}, vertices, 2);
+            var water = new Mesh(0, new int[7], new byte[stride], 1);
+            var solid = new Mesh(0, new int[]{1, 0, 0, 0, 0, 0, 0}, new byte[stride]);
+            for (int codec : new int[]{MeshCompression.DEFLATE, MeshCompression.LZ4}) {
+                Path file = root.resolve("mixed-" + stride + "-" + codec + ".ntc");
+                RegionFile.update(file, Map.of(0, mixed, 1, water, 2, solid), codec);
+                try (var archive = RegionFile.open(file)) {
+                    equivalent(mixed, RegionFile.read(archive, 0, stride));
+                    equivalent(water, RegionFile.read(archive, 1, stride));
+                    equivalent(solid, RegionFile.read(archive, 2, stride));
+                }
+            }
+            var area = new CacheStorage.Area(0, 0, 0, 64, -4, 19, 5);
+            var sorted = TranslucentOrder.prepare(mixed, stride, SectionPos.asLong(5, 0, 0), area);
+            check(sorted.quads() == 3 && sorted.translucent() == 2
+                    && Arrays.equals(sorted.vertices(), 0, stride, vertices, stride, stride * 2)
+                    && sorted.vertices()[stride * 2] == 42 && sorted != mixed,
+                    "order water and glass without changing the shared mesh or solid geometry");
+            byte[] bad = MeshCompression.serialize(mixed);
+            ByteBuffer.wrap(bad).putInt(4, Integer.MAX_VALUE);
+            try {
+                Mesh.read(new DataInputStream(new ByteArrayInputStream(bad)), stride);
+                throw new AssertionError("invalid translucent count accepted");
+            } catch (IOException expected) {
+                // Reject corrupt dimensions before allocating or uploading geometry.
+            }
+        }
+    }
+
     private static void invalidPayload() throws IOException {
         var bytes = new ByteArrayOutputStream();
         try (var output = new DataOutputStream(bytes)) {
@@ -297,6 +341,13 @@ public final class StorageChecks {
         check(pacing.next(config, now + 32_000_000) > reduced, "the budget recovers when frames are stable");
         var area = new CacheStorage.Area(0, 8, 0, 67, -4, 19, 16);
         var view = new ViewPriority(1, 0, 0);
+        long behind = SectionPos.asLong(-6, 8, 0);
+        long ahead = SectionPos.asLong(6, 8, 0);
+        long far = SectionPos.asLong(32, 8, 0);
+        check(view.score(behind, area) < view.score(far, area), "nearby terrain precedes distant visible terrain");
+        check(view.score(ahead, area) < view.score(behind, area), "camera breaks equal-distance ties");
+        check(view.score(Region.of(behind), area) < view.score(Region.of(far), area), "near regions read first");
+        check(area.priority(ahead) < area.priority(far), "normal render distance does not delay nearby slots");
         check(view.penalty(SectionPos.asLong(32, 8, 0), area) == 0
                 && view.penalty(SectionPos.asLong(-32, 8, 0), area) > 0, "the facing direction is prioritized");
     }
@@ -331,7 +382,103 @@ public final class StorageChecks {
         var panel = builder.build().iterator().next();
         int controls = panel.pages().stream().flatMap(page -> page.groups().stream())
                 .mapToInt(group -> group.options().size()).sum();
-        check(controls == 11, "Sodium configuration panel registers all eleven options");
+        check(controls == 18, "Sodium configuration panel registers all options");
+    }
+
+    private static void protection(Path root) throws Exception {
+        String dimension = "minecraft:overworld";
+        String folder = "a".repeat(64);
+        Path overworld = Files.createDirectories(root.resolve(folder));
+        Path nether = Files.createDirectories(root.resolve("b".repeat(64)));
+        var pin = new BasePins.Pin(folder, -1, 0, "Home", 16, java.util.List.of());
+        BasePins.set(root, dimension, java.util.List.of(pin));
+        var same = BasePins.load(root).get(dimension).getFirst();
+        check(pin.equals(same), "negative base coordinates persist");
+        long edge = SectionPos.asLong(15, -3, 0);
+        check(pin.contains(edge) && !pin.contains(SectionPos.asLong(15, 2, 1)),
+                "circular protection across heights");
+        var area = new CacheStorage.Area(20, 0, 0, 64, -4, 19, 5, java.util.List.of(pin));
+        check(area.priority(SectionPos.asLong(15, 0, 0)) < area.priority(SectionPos.asLong(25, 0, 0)),
+                "base wins at equal distances");
+        Path keep = Files.write(overworld.resolve(Region.of(edge).filename()), new byte[10]);
+        Path away = Files.write(overworld.resolve("9_0_9.ntc"), new byte[20]);
+        Path other = Files.write(nether.resolve(keep.getFileName()), new byte[30]);
+        check(CacheStorage.trimTo(root, 1) == 10 && Files.exists(keep)
+                && !Files.exists(away) && !Files.exists(other), "only the pinned dimension survives pressure");
+        BasePins.set(root, dimension, java.util.List.of());
+        check(CacheStorage.trimTo(root, 0) == 0 && !Files.exists(keep), "unpin allows cleanup");
+        Path cfg = root.resolve("test.json");
+        Files.writeString(cfg, "{\"nether\":false,\"other\":false,\"radius\":77}");
+        var old = CacheSettings.read(cfg);
+        check(old.effective().radius() == 77 && old.profile() == CacheSettings.Profile.CUSTOM,
+                "existing settings keep manual limits");
+        check(old.allows(dimension) && old.allows("minecraft:the_end")
+                && !old.allows("minecraft:the_nether") && !old.allows("example:moon"),
+                "dimension filters are independent");
+        check(CacheSettings.DEFAULT.effective().radius() == 64, "balanced preset");
+    }
+
+    private static void multipleBases(Path root) throws Exception {
+        String dim = "minecraft:overworld";
+        String old = "a".repeat(64);
+        String next = "b".repeat(64);
+        Files.createDirectories(root.resolve(old));
+        Files.writeString(root.resolve("bases.json"), """
+                {"pins":{"minecraft:overworld":{"folder":"%s","blockX":0,"blockZ":0}}}
+                """.formatted(old));
+        var migrated = BasePins.bind(new CacheIdentity(root, root.resolve(next), QUAD_BYTES), dim).getFirst();
+        check(migrated.radius() == CacheSettings.get().baseRadius() && migrated.previous().contains(old),
+                "preserve legacy bases and original compatibility folder");
+        var harbor = new BasePins.Pin(next, 800, 0, "Harbor", 3, java.util.List.of());
+        BasePins.set(root, dim, java.util.List.of(migrated, harbor));
+        var list = BasePins.load(root).get(dim);
+        check(list.size() == 2 && list.getLast().equals(harbor), "per-base names and radii persisted");
+        Path saved = Files.write(root.resolve(old).resolve("0_0_0.ntc"), new byte[5]);
+        Path current = Files.createDirectories(root.resolve(next));
+        Path protectedFile = Files.write(current.resolve("6_0_0.ntc"), new byte[12]);
+        Files.write(current.resolve("9_0_0.ntc"), new byte[10]);
+        check(CacheStorage.baseUsage(root, harbor).get(3, TimeUnit.SECONDS) == 12, "per-base disk usage");
+        check(CacheStorage.trimTo(root, 0) == 17 && Files.exists(saved) && Files.exists(protectedFile),
+                "protect multiple areas across identity changes");
+        BasePins.set(root, dim, java.util.List.of(migrated));
+        check(CacheStorage.trimTo(root, 0) == 5 && Files.exists(saved), "remove one base independently");
+    }
+
+    private static void incrementalPlanning() {
+        var start = new CacheStorage.Area(0, 0, 0, 16, -4, 19, 5);
+        var east = new CacheStorage.Area(3, 0, 0, 16, -4, 19, 5);
+        check(!new Region(0, 0, 0).gainsCoverage(start, east), "interior not reread");
+        check(new Region(2, 0, 0).gainsCoverage(start, east), "partially exposed edge is discovered");
+        check(!new Region(-2, 0, 0).gainsCoverage(start, east), "receding edge is not reread");
+        check(CacheSession.ring(3, 0, 500) < CacheSession.ring(4, 0, 1), "near ring precedes next ring");
+        check(CacheSession.memoryBudget(2048, 2000, 200, 384) == 120, "reserve headroom for live builds");
+        check(CacheSession.memoryBudget(2048, 500, 200, 384) == 384, "recover cache budget");
+        check(CacheStorage.unchanged(mesh(3, 10), mesh(3, 10)) && !CacheStorage.unchanged(mesh(3, 10), mesh(3, 11)),
+                "compare exact vertex content before compression");
+    }
+
+    private static void movingWater() throws Exception {
+        long key = SectionPos.asLong(0, 0, 0);
+        byte[] data = new byte[3 * QUAD_BYTES];
+        var vertices = ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < 4; i++) vertices.putShort(64 + i * 16, (short) (20 * 2048));
+        var mesh = new Mesh(0, new int[]{1,0,0,0,0,0,0}, data, 2);
+        var terrain = new FakeTerrain();
+        terrain.installed.add(key);
+        var order = new MovingTranslucency();
+        order.track(key, mesh, 64);
+        for (int side : new int[]{-32, 32}) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            int sent = 0;
+            while (sent == 0 && System.nanoTime() < deadline) {
+                sent = order.update(terrain, side, 8, 8, System.nanoTime(), 256);
+                Thread.sleep(5);
+            }
+            check(sent == 128, "only translucent prefix uploaded after changing sides");
+        }
+        order.remove(key);
+        check(order.update(terrain, -32, 8, 8, System.nanoTime(), 256) == 0, "live replacement cancels resort");
+        order.close();
     }
 
     private static final class FakeTerrain implements TerrainAccess {
@@ -343,6 +490,9 @@ public final class StorageChecks {
 
         @Override
         public void ntc$bind(CacheSession session) { this.session = session; }
+
+        @Override
+        public boolean ntc$updateTranslucent(long key, byte[] prefix) { return installed.contains(key); }
 
         @Override
         public boolean ntc$restore(long key, Mesh mesh) { return installed.add(key); }
@@ -362,6 +512,7 @@ public final class StorageChecks {
 
     private static void equivalent(Mesh expected, Mesh actual) {
         check(actual != null && expected.bounds() == actual.bounds()
+                && expected.translucent() == actual.translucent()
                 && Arrays.equals(expected.counts(), actual.counts())
                 && Arrays.equals(expected.vertices(), actual.vertices()), "mesh contents");
     }

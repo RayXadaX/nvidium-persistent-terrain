@@ -10,12 +10,14 @@ import net.minecraft.core.SectionPos;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.List;
+
+import java.util.function.BiConsumer;
 
 public final class RendererCache {
     private static final Logger LOGGER = LoggerFactory.getLogger("Nvidium Terrain Cache");
     private final TerrainAccess terrain;
     private ClientLevel owner;
+    private String dimension;
     private Object atlasLayout;
     private CacheSession session;
     private boolean disabled;
@@ -39,7 +41,15 @@ public final class RendererCache {
             return;
         }
         if (level == null || !client.isLocalServer() || client.getSingleplayerServer() == null) return;
-        owner = level;
+        if (owner == null) {
+            owner = level;
+            dimension = level.dimension().identifier().toString();
+        }
+        if (!CacheSettings.get().allows(dimension)) {
+            close(true);
+            atlasLayout = null;
+            return;
+        }
         try {
             var atlas = CacheIdentity.blockAtlas(client);
             if (atlas.ntc$sprites() == atlasLayout || atlas.ntc$sprites().isEmpty()) return;
@@ -48,6 +58,12 @@ public final class RendererCache {
             var identity = CacheIdentity.create(client, level, terrain.ntc$quadBytes(), atlas);
             if (identity != null) {
                 session = new CacheSession(identity, terrain, level.getMinSectionY(), level.getMaxSectionY());
+                try {
+                    session.pins = BasePins.bind(identity, dimension);
+                } catch (java.io.IOException e) {
+                    LOGGER.warn("Cannot read protected terrain settings", e);
+                }
+                CacheSession.active = session;
                 terrain.ntc$bind(session);
             }
         } catch (RuntimeException exception) {
@@ -56,7 +72,7 @@ public final class RendererCache {
         }
     }
 
-    public boolean render(double x, double y, double z, int availableMiB, boolean gpuAvailable) {
+    public boolean render(double x, double y, double z, int availableMiB, int usedMiB) {
         bind();
         if (session == null) return false;
         var sodium = (SodiumWorld) SodiumWorldRenderer.instance();
@@ -67,9 +83,10 @@ public final class RendererCache {
         var forward = client.gameRenderer.mainCamera().forwardVector();
         var view = CacheSettings.get().prioritizeView() ? new ViewPriority(forward.x(), forward.y(), forward.z())
                 : ViewPriority.NONE;
+        session.frameState(usedMiB, x, y, z);
         return session.render(SectionPos.posToSectionCoord(x), SectionPos.posToSectionCoord(y),
                 SectionPos.posToSectionCoord(z), client.options.getEffectiveRenderDistance(),
-                Nvidium.config.region_keep_distance, availableMiB, gpuAvailable, view, key -> {
+                Nvidium.config.region_keep_distance, availableMiB, usedMiB + 128 < availableMiB, view, key -> {
                     var section = sections.ntc$section(SectionPos.x(key), SectionPos.y(key), SectionPos.z(key));
                     return section != null && section.isBuilt();
                 });
@@ -79,7 +96,7 @@ public final class RendererCache {
         if (session != null) session.committed(elapsedNs);
     }
 
-    public void debugInfo(List<String> lines) {
+    public void debugInfo(BiConsumer<String, String> lines) {
         if (session != null) session.debugInfo(lines);
     }
 
